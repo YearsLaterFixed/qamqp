@@ -1006,12 +1006,12 @@ void tst_QAMQPClient::clientPropertiesMerge()
     defaults.insert("platform", "Qt");
     QAmqpTable custom;
     custom.insert("version", "custom-version");
-    custom.insert("operator", "MFT");
+    custom.insert("operator", "test-operator");
 
     const QAmqpTable merged = QAmqpClientPrivate::mergeClientProperties(defaults, custom);
     QCOMPARE(merged.value("version").toString(), QString("custom-version"));
     QCOMPARE(merged.value("platform").toString(), QString("Qt"));
-    QCOMPARE(merged.value("operator").toString(), QString("MFT"));
+    QCOMPARE(merged.value("operator").toString(), QString("test-operator"));
 }
 
 void tst_QAMQPClient::writeQueueReservation_data()

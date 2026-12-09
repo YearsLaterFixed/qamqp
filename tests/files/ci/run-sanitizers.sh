@@ -5,6 +5,13 @@ set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 work=${1:?Specify a scratch output directory outside the source tree}
+: "${QAMQP_EXPECT_QT:?Set the exact expected Qt patch version}"
+actual_qt=$(qmake -query QT_VERSION)
+if [ "$actual_qt" != "$QAMQP_EXPECT_QT" ]; then
+  echo "Sanitizer Qt version $actual_qt does not match expected $QAMQP_EXPECT_QT" >&2
+  exit 1
+fi
+echo "Sanitizer qmake -query QT_VERSION: $actual_qt"
 mkdir -p "$work"
 flags='-fsanitize=address,undefined -fno-omit-frame-pointer -g'
 cmake -S "$root" -B "$work/library" -DBUILD_SHARED_LIBS=ON \
