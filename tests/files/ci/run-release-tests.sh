@@ -15,12 +15,38 @@ mkdir "$evidence"
 trap 'echo "Release validation failed at line $LINENO; see $evidence" >&2' ERR
 
 : "${QAMQP_EXPECT_QT:?Set the exact expected Qt patch version}"
+: "${QAMQP_EXPECT_VERSION:?Set the independently expected release version}"
 : "${QAMQP_BROKER_CONTAINER:?Set the disposable test broker container name}"
 : "${QAMQP_BROKER_IMAGE:?Set the pinned broker image reference}"
 : "${QAMQP_EXECUTION_IMAGE:?Set the execution image identity}"
 
+source_commit=$(git -c safe.directory="$root" -C "$root" rev-parse HEAD)
+version=$(git -c safe.directory="$root" -C "$root" show HEAD:qamqp.pri \
+  | sed -n 's/\r$//; s/^QAMQP_VERSION = //p')
+if [ "$version" != "$QAMQP_EXPECT_VERSION" ]; then
+  echo "Source version $version does not match expected $QAMQP_EXPECT_VERSION" >&2
+  exit 1
+fi
+case "${GITHUB_REF:-}" in
+  refs/tags/*)
+    test "$GITHUB_REF" = "refs/tags/v$QAMQP_EXPECT_VERSION"
+    test "$(git -c safe.directory="$root" -C "$root" cat-file -t "$GITHUB_REF")" = tag
+    test "$(git -c safe.directory="$root" -C "$root" rev-parse "$GITHUB_REF^{commit}")" = "$source_commit"
+    ;;
+esac
 {
-  echo "Source commit: $(git -c safe.directory="$root" -C "$root" rev-parse HEAD)"
+  echo "Release version: $QAMQP_EXPECT_VERSION"
+  echo "Source commit: $source_commit"
+  echo "Ref: ${GITHUB_REF:-local-HEAD}"
+  echo "Run ID: ${GITHUB_RUN_ID:-not-a-CI-run}"
+  echo "Run attempt: ${GITHUB_RUN_ATTEMPT:-not-a-CI-run}"
+  if [ -n "${GITHUB_RUN_ID:-}" ]; then
+    echo "Run URL: ${GITHUB_SERVER_URL:?}/${GITHUB_REPOSITORY:?}/actions/runs/$GITHUB_RUN_ID"
+  fi
+} > "$evidence/release-identity.txt"
+
+{
+  echo "Source commit: $source_commit"
   echo "Execution image: $QAMQP_EXECUTION_IMAGE"
   echo "Broker image: $QAMQP_BROKER_IMAGE"
   echo "Qt source SHA-256: ${QAMQP_QT_SOURCE_SHA256:-provided-by-install-qt-action}"
@@ -31,6 +57,7 @@ trap 'echo "Release validation failed at line $LINENO; see $evidence" >&2' ERR
   c++ --version
   cmake --version
   qmake -v
+  echo "qmake -query QT_VERSION: $(qmake -query QT_VERSION)"
   openssl version -a
   docker inspect --format 'Broker image ID: {{.Image}}' "$QAMQP_BROKER_CONTAINER"
   docker exec --user rabbitmq "$QAMQP_BROKER_CONTAINER" rabbitmq-diagnostics -q server_version
@@ -52,11 +79,13 @@ if [ -n "${QAMQP_EXPECT_DEBIAN:-}" ]; then
   test "$(dpkg --print-architecture)" = amd64
 fi
 
-version=$(git -c safe.directory="$root" -C "$root" show HEAD:qamqp.pri \
-  | sed -n 's/^QAMQP_VERSION = //p')
-test -n "$version"
 git -c safe.directory="$root" -C "$root" archive --format=tar --prefix="qamqp-$version/" \
-  HEAD -- . ':!logs' | gzip -n > "$evidence/qamqp-$version.tar.gz"
+  HEAD -- . ':!logs' ':!*.bak' ':!*.orig' ':!*.rej' | gzip -n > "$evidence/qamqp-$version.tar.gz"
+git -c safe.directory="$root" -C "$root" archive --format=tar --prefix="qamqp-$version/" \
+  HEAD -- . ':!logs' ':!*.bak' ':!*.orig' ':!*.rej' | gzip -n > "$work/repeated-archive.tar.gz"
+cmp "$evidence/qamqp-$version.tar.gz" "$work/repeated-archive.tar.gz"
+rm "$work/repeated-archive.tar.gz"
+(cd "$evidence" && sha256sum "qamqp-$version.tar.gz" > source-SHA256SUMS)
 mkdir "$work/extracted"
 tar -xzf "$evidence/qamqp-$version.tar.gz" -C "$work/extracted"
 source_dir="$work/extracted/qamqp-$version"
@@ -138,7 +167,7 @@ PY
 mkdir "$work/src"
 (cd "$work/src" && qmake "$source_dir/src/src.pro" && make -j2) \
   > "$evidence/library-build.txt" 2>&1
-qt_library_path=${LD_LIBRARY_PATH:-}
+qt_library_path="$(qmake -query QT_INSTALL_LIBS)${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export LD_LIBRARY_PATH="$work/src${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 for suite in qamqpparser qamqpflow qamqpclient qamqpchannel qamqpqueue qamqpexchange; do

@@ -1,17 +1,17 @@
 [![QAMQP CI](https://github.com/YearsLaterFixed/qamqp/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/YearsLaterFixed/qamqp/actions/workflows/ci.yml)
 
-# QAMQP 1.0.0
+# QAMQP 1.0.1
 
 An asynchronous Qt AMQP 0.9.1 client, maintained by
 [YearsLaterFixed](https://github.com/YearsLaterFixed/qamqp), derived from
 [mbroadst/qamqp](https://github.com/mbroadst/qamqp). RabbitMQ is the tested broker.
 
-| Tested baseline | Coverage |
+| Validation baseline | Coverage |
 | --- | --- |
-| Debian 11, Qt 5.15.2, GCC 10.2.1, C++11 | Full local broker/TLS/reconnect suite and source-package consumers |
-| Linux CI, Qt 5.15.2 and Qt 6.5.3 | Parser/flow, shared/static CMake packages and Git-free qmake builds |
-| RabbitMQ 3.13, Qt 5.15.2 | Delivery, confirms, overflow, reconnect, verified TLS and multi-channel soak |
-| Qt 5.15.2 with AddressSanitizer/UndefinedBehaviorSanitizer | Parser and controlled-socket lifecycle tests |
+| 1.0.1 standalone validation: Debian 13.8 Trixie amd64, Qt 6.12.1 LTS, GCC 14.2.0 | All six suites, broker/TLS/failure recovery, sanitizers, 100-cycle soak, installed consumers and ABI compatibility |
+| 1.0.1 standalone validation: Ubuntu 22.04 amd64, Qt 5.15.2, GCC 11.4.0 | The same standalone validation gates, including the legacy TLS runtime |
+| Retained CI: Qt 6.5.3 | Parser/flow and Git-free package checks; not a new local certification |
+| Historical 1.0.0: Debian 11, Qt 5.15.2, GCC 10.2.1, C++11 | Original release baseline, preserved separately in the validation record |
 
 Qt 6 uses its own required language level. Historical upstream platform claims
 are not a fresh Windows/macOS certification. See [CHANGELOG.md](CHANGELOG.md)
@@ -21,9 +21,9 @@ Examples are in [tutorials](tutorials).
 ## Testing
 
 GitHub Actions runs the parser and channel-flow suites without a broker on Qt
-5.15.2 and Qt 6.5.3. A separate Qt 5.15.2 job starts RabbitMQ with the test TLS
-certificates and runs the client, exchange, queue, and channel integration
-suites, including reconnect tests.
+5.15.2 and Qt 6.5.3. Both required full-validation targets start RabbitMQ 3.13.7
+with fresh TLS fixtures and run all six suites, including integration and
+six-stream failure/recovery tests.
 
 The full release-validation matrix also configures a Linux amd64 target for
 **Debian 13.8 Trixie + Qt 6.12 LTS (exact Qt 6.12.1)**. It builds Qt Core,
@@ -31,12 +31,16 @@ Network and Test from checksum-verified Qt Base sources in a digest-pinned
 Debian image, using a fixed Debian package snapshot. Both full-validation
 targets run all six suites, the 100-cycle multi-channel reconnect soak and
 Git-free shared/static CMake and qmake consumers. The Trixie target additionally
-runs parser/flow with ASan/UBSan and leak detection. Existing Qt 6.5.3 checks
-and the legacy sanitizer job remain in place.
+runs parser/flow with ASan/UBSan and leak detection. The separate Ubuntu
+sanitizer job uses the pinned Qt 5.15.2 SDK, checks and records
+`qmake -query QT_VERSION`, and no longer relies on the runner's distro Qt.
+Existing Qt 6.5.3 checks remain in place.
 
-These are configured release gates, not a claim that the new target has passed
-or that another architecture is certified. Each run publishes the exact Qt
-patch, image identities, compiler, architecture, Qt/TLS configuration, complete
+Standalone 1.0.1 source-snapshot checks passed on the two required environments
+listed above; see [docs/VALIDATION.md](docs/VALIDATION.md). These results are
+distinct from merged-commit and annotated-tag CI and do not certify another
+architecture. Each run publishes the exact Qt patch, image identities, compiler,
+architecture, Qt/TLS configuration, complete
 installed package versions, test results and checksums. See
 [docs/RELEASE.md](docs/RELEASE.md) for reproduction and required-check policy.
 
@@ -104,7 +108,7 @@ For a vendored source checkout, use `add_subdirectory(third_party/qamqp)` and
 link `QAMQP::qamqp` instead of maintaining another source list or library version.
 Set `BUILD_SHARED_LIBS=ON` for the shared ABI-1 library or `OFF` for static linking.
 Run the Git-free install/consumer gate with
-`QAMQP_EXPECT_VERSION=1.0.0 bash tests/files/ci/check-release.sh /tmp/qamqp-package-check`.
+`QAMQP_EXPECT_VERSION=1.0.1 bash tests/files/ci/check-release.sh /tmp/qamqp-package-check`.
 
 Incoming method validation covers connection start/secure/tune/open-ok/close,
 channel open-ok/flow/close, exchange and queue replies, basic delivery/get/return,
@@ -472,6 +476,14 @@ version/SONAME and notice contents, and collect sanitizer and reconnect-soak
 evidence. See [docs/RELEASE.md](docs/RELEASE.md) for the exact commands and gates.
 Release assets carry checksums; use the tagged source and record its commit.
 
+Version 1.0.1 adds lifetime queue-discard, automatic-reconnect and writer
+diagnostics without changing public object layout or SONAME 1. Counters do not
+prove complete application-state recovery or measure allocator RSS.
+Opt-in reconnect jitter/backoff, correlated asynchronous per-publish outcomes,
+and new platform/architecture certifications remain deferred. Existing publish
+admission/aggregate-confirm semantics and application-owned retry/reconciliation
+policies are unchanged.
+
 <details>
 <summary>Inherited protocol-method reference</summary>
 
@@ -564,4 +576,6 @@ contracts above take precedence over historical platform/support claims.
 </details>
 
 ## Credits
-* Thank you to [@fuCtor](https://github.com/fuCtor) for the original implementation work.
+
+* Thanks to [Alexey Shcherbakov](https://github.com/fuCtor) for the original implementation (2012-2014).
+* Thanks to [Matt Broadstone](https://github.com/mbroadst) for upstream maintenance and feature development (2014-2015).

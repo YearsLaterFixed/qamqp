@@ -1,5 +1,16 @@
-# QAMQP 1.0.1 (unreleased)
+# QAMQP 1.0.1
 
+- Updated CMake, qmake and public/runtime release metadata to 1.0.1 while
+  retaining SONAME `libqamqp.so.1`.
+- Added pinned Debian 13.8 Trixie amd64 / Qt 6.12.1 LTS validation alongside
+  Qt 5.15.2 on Ubuntu 22.04. Evidence records exact SDK/image/package identities;
+  historical 1.0.0 validation remains separate.
+- Added six-stream real broker-restart, overflow-isolation and controlled
+  write/heartbeat recovery gates, retaining the 100-cycle graceful reconnect
+  soak and the generic 64-message / 4 MiB / 1 MiB bounded receive profile.
+- Verified installed shared/static CMake and qmake consumers, public layout,
+  SONAME 1 and unchanged 1.0.0 consumer binaries against the 1.0.1 source
+  snapshot within each Qt/toolchain target.
 - Added separate scheduled/started automatic-reconnect notifications, effective
   delay/pending-state getters, a one-based recovery-episode index and a lifetime
   automatic-attempt count. Episodes reset at AMQP open, not TCP connect.
@@ -22,8 +33,10 @@
   including coalescing, obsolete-result rejection and object lifetime handling.
   Counters do not measure RSS or detect every possible source of lost state.
 - These are additive non-virtual APIs with private storage; public object
-  layout and SONAME 1 are unchanged. Release version metadata remains 1.0.0
-  until the release-preparation step.
+  layout and SONAME 1 are unchanged.
+- Reconnect jitter/backoff, correlated asynchronous per-publish outcomes and
+  additional platform/architecture certifications remain deferred. No automatic
+  replay of ambiguous writer-owned publishes or exactly-once guarantee is added.
 
 # QAMQP 1.0.0
 

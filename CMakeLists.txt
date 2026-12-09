@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Fabian Suhr (YearsLaterFixed)
 cmake_minimum_required(VERSION 3.14)
 
-project(QAMQP VERSION 1.0.0 LANGUAGES CXX)
+project(QAMQP VERSION 1.0.1 LANGUAGES CXX)
 
 set(CMAKE_AUTOMOC ON)
 

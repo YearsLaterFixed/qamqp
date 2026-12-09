@@ -19,7 +19,8 @@ fi
 trap 'echo "Package validation failed at line $LINENO; see $work" >&2' ERR
 source_dir="$work/source"
 mkdir "$source_dir"
-tar -C "$root" --exclude='./.git' --exclude='./logs' -cf - . | tar -xf - -C "$source_dir"
+tar -C "$root" --exclude='./.git' --exclude='./logs' --exclude='*.bak' \
+  --exclude='*.orig' --exclude='*.rej' -cf - . | tar -xf - -C "$source_dir"
 test ! -e "$source_dir/.git"
 test "$(sed 's/\r$//' "$source_dir/qamqp.pri" | sed -n 's/^QAMQP_VERSION = //p')" = "$expected"
 test "$(sed -n 's/\r$//; s/^#define QAMQP_VERSION "\(.*\)"/\1/p' "$source_dir/src/qamqpglobal.h")" = "$expected"

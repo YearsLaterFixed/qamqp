@@ -4,12 +4,12 @@
 set -Eeuo pipefail
 
 work=$(realpath -m "${1:?Specify an empty ABI output directory}")
-candidate=$(realpath "${2:?Specify the installed candidate prefix}")
+release=$(realpath "${2:?Specify the installed release prefix}")
 expected=${QAMQP_EXPECT_VERSION:?Supply the independently expected release version}
 baseline_commit=87f8868992f2137cb9112266530b3efb1d7a526c
 baseline_sha256=4bb30ca024cff6b631fe6eb6e6bc946f4d902ab8061a1f4ffe04db76bf5d634e
 case "$work/" in
-  "$candidate/"*) echo 'ABI output must be outside the installed candidate' >&2; exit 1 ;;
+  "$release/"*) echo 'ABI output must be outside the installed release' >&2; exit 1 ;;
 esac
 mkdir -p "$work"
 if [ -n "$(ls -A "$work")" ]; then
@@ -19,9 +19,9 @@ trap 'echo "ABI validation failed at line $LINENO; see $work" >&2' ERR
 abidiff --version
 save_reports() {
   mkdir -p "$work/evidence"
-  for file in environment.txt public-headers.diff public-api.suppr baseline-symbols.txt candidate-symbols.txt \
-      abidiff.txt old-consumer.sha256 baseline-loaded-libraries.txt candidate-loaded-libraries.txt \
-      baseline-layout.txt candidate-layout.txt; do
+  for file in environment.txt public-headers.diff public-api.suppr baseline-symbols.txt release-symbols.txt \
+      abidiff.txt old-consumer.sha256 baseline-loaded-libraries.txt release-loaded-libraries.txt \
+      baseline-layout.txt release-layout.txt; do
     if [ -f "$work/$file" ]; then cp "$work/$file" "$work/evidence/"; fi
   done
 }
@@ -43,7 +43,7 @@ baseline="$work/baseline-install"
 {
   echo "Baseline commit: $baseline_commit"
   echo "Baseline archive SHA-256: $baseline_sha256"
-  echo "Candidate release: $expected"
+  echo "Release under test: $expected"
   qmake -v
   c++ --version
   abidiff --version
@@ -54,18 +54,18 @@ cmake -S "$work/baseline-source" -B "$work/baseline-build" \
 cmake --build "$work/baseline-build" -j2
 cmake --install "$work/baseline-build"
 old_library="$baseline/lib/libqamqp.so.1.0.0"
-new_library="$candidate/lib/libqamqp.so.$expected"
+new_library="$release/lib/libqamqp.so.$expected"
 for library in "$old_library" "$new_library"; do
   test -s "$library"
   readelf -d "$library" | grep -F 'Library soname: [libqamqp.so.1]'
   readelf -S "$library" | grep -F '.debug_info'
 done
-diff -ru "$baseline/include" "$candidate/include" > "$work/public-headers.diff" || {
+diff -ru "$baseline/include" "$release/include" > "$work/public-headers.diff" || {
   status=$?
   test "$status" = 1
 }
 nm -D --defined-only --demangle "$old_library" > "$work/baseline-symbols.txt"
-nm -D --defined-only --demangle "$new_library" > "$work/candidate-symbols.txt"
+nm -D --defined-only --demangle "$new_library" > "$work/release-symbols.txt"
 for symbol in 'QAmqpQueue::discardedMessageCount() const' \
     'QAmqpQueue::discardedMessageCount(QAmqpQueue::OverflowReason) const' \
     'QAmqpClient::isReconnectScheduled() const' 'QAmqpClient::scheduledReconnectDelay() const' \
@@ -73,7 +73,7 @@ for symbol in 'QAmqpQueue::discardedMessageCount() const' \
     'QAmqpClient::writeQueueOverflowCount() const' 'QAmqpClient::writeQueueDiscardCount() const' \
     'QAmqpClient::discardedWriteBytes() const' 'QAmqpClient::reconnectScheduled(' \
     'QAmqpClient::reconnectAttemptStarted('; do
-  grep -F "$symbol" "$work/candidate-symbols.txt"
+  grep -F "$symbol" "$work/release-symbols.txt"
 done
 cat > "$work/public-api.suppr" <<'SUPPRESS'
 [suppress_function]
@@ -83,7 +83,7 @@ cat > "$work/public-api.suppr" <<'SUPPRESS'
 SUPPRESS
 abidiff --no-added-syms --drop-private-types --no-default-suppression \
   --suppressions "$work/public-api.suppr" \
-  --headers-dir1 "$baseline/include/qamqp" --headers-dir2 "$candidate/include/qamqp" \
+  --headers-dir1 "$baseline/include/qamqp" --headers-dir2 "$release/include/qamqp" \
   "$old_library" "$new_library" > "$work/abidiff.txt" 2>&1 || {
     status=$?
     cat "$work/abidiff.txt"
@@ -161,8 +161,8 @@ cmake -S "$work/old-consumer-source" -B "$work/old-consumer-build" \
 cmake --build "$work/old-consumer-build" -j2
 binary="$work/old-consumer-build/old-consumer"
 sha256sum "$binary" > "$work/old-consumer.sha256"
-for prefix in "$baseline" "$candidate"; do
-  label=candidate
+for prefix in "$baseline" "$release"; do
+  label=release
   runtime=$expected
   if [ "$prefix" = "$baseline" ]; then label=baseline; runtime=1.0.0; fi
   LD_LIBRARY_PATH="$prefix/lib${qt_library_path:+:$qt_library_path}" LD_TRACE_LOADED_OBJECTS=1 \
@@ -184,10 +184,10 @@ find_package(QAMQP CONFIG REQUIRED)
 add_executable(layout layout.cpp)
 target_link_libraries(layout PRIVATE QAMQP::qamqp)
 CMAKE
-cmake -S "$work/layout-source" -B "$work/candidate-layout-build" \
-  -DQAMQP_DIR="$candidate/lib/cmake/QAMQP" -DCMAKE_PREFIX_PATH="${CMAKE_PREFIX_PATH:-}"
-cmake --build "$work/candidate-layout-build" -j2
-LD_LIBRARY_PATH="$candidate/lib${qt_library_path:+:$qt_library_path}" \
-  "$work/candidate-layout-build/layout" > "$work/candidate-layout.txt"
-cmp "$work/baseline-layout.txt" "$work/candidate-layout.txt"
+cmake -S "$work/layout-source" -B "$work/release-layout-build" \
+  -DQAMQP_DIR="$release/lib/cmake/QAMQP" -DCMAKE_PREFIX_PATH="${CMAKE_PREFIX_PATH:-}"
+cmake --build "$work/release-layout-build" -j2
+LD_LIBRARY_PATH="$release/lib${qt_library_path:+:$qt_library_path}" \
+  "$work/release-layout-build/layout" > "$work/release-layout.txt"
+cmp "$work/baseline-layout.txt" "$work/release-layout.txt"
 echo 'Same-toolchain public ABI/layout, SONAME 1 and unchanged old-API binary: PASS'

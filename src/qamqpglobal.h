@@ -3,7 +3,7 @@
  * Copyright (C) 2012-2014 Alexey Shcherbakov
  * Copyright (C) 2014-2015 Matt Broadstone
  * Copyright (C) 2026 Fabian Suhr (YearsLaterFixed)
- * Modified: 2026-11-04 - fork maintenance and release hardening.
+ * Modified: 2026-12-08 - fork maintenance and release hardening.
  * Upstream: https://github.com/mbroadst/qamqp
  * Fork/Contact: https://github.com/YearsLaterFixed/qamqp
  *
@@ -52,7 +52,7 @@
 #define AMQP_BASIC_APP_ID_FLAG (1 << 3)
 #define AMQP_BASIC_CLUSTER_ID_FLAG (1 << 2)
 
-#define QAMQP_VERSION "1.0.0"
+#define QAMQP_VERSION "1.0.1"
 
 #define AMQP_CONNECTION_FORCED 320
 
