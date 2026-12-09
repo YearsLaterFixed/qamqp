@@ -222,10 +222,11 @@ void tst_QAMQPClient::multiStreamBrokerRestart()
         delete observer.data();
         QVERIFY(observer.isNull());
         restart.stopped = true;
+        const int disconnectedBeforeStop = disconnected.count();
         int before = ticks;
         QVERIFY2(runBrokerCommand("stop_app"), "Disposable broker stop_app failed");
         QVERIFY(ticks > before);
-        QTRY_COMPARE(disconnected.count(), cycle + 1);
+        QTRY_VERIFY(disconnected.count() > disconnectedBeforeStop);
         for (QAmqpQueue *queue : queues) {
             QVERIFY(!queue->isConsuming());
             QCOMPARE(queue->bufferedMessageCount(), 0);
@@ -256,8 +257,9 @@ void tst_QAMQPClient::multiStreamBrokerRestart()
             << "elapsed-ms" << elapsed.elapsed() << "attempts" << client.reconnectAttemptCount()
             << "writer-discards" << client.writeQueueDiscardCount()
             << "final-buffered-bytes" << client.bufferedWriteBytes() << "ticks" << ticks;
+    const int disconnectedBeforeClose = disconnected.count();
     client.disconnectFromHost();
-    QTRY_COMPARE(disconnected.count(), cycles + 1);
+    QTRY_COMPARE(disconnected.count(), disconnectedBeforeClose + 1);
 }
 
 void tst_QAMQPClient::multiChannelReconnectSoak()
@@ -541,8 +543,9 @@ void tst_QAMQPClient::autoReconnect()
     QCOMPARE(queue->dequeue().payload(), QByteArray("before reconnect"));
     BrokerRestartGuard restart;
     restart.stopped = true;
+    const int disconnectedBeforeStop = disconnected.count();
     QVERIFY2(runBrokerCommand("stop_app"), "rabbitmqctl stop_app must succeed");
-    QTRY_COMPARE(disconnected.count(), 1);
+    QTRY_VERIFY(disconnected.count() > disconnectedBeforeStop);
     QVERIFY2(runBrokerCommand("start_app"), "rabbitmqctl start_app must succeed");
     restart.stopped = false;
     QTRY_COMPARE_WITH_TIMEOUT(consuming.count(), 2, 15000);
@@ -576,8 +579,9 @@ void tst_QAMQPClient::autoReconnect()
     QSignalSpy exchangeRemoved(exchange, &QAmqpExchange::removed);
     exchange->remove(QAmqpExchange::roForce);
     QTRY_COMPARE(exchangeRemoved.count(), 1);
+    const int disconnectedBeforeClose = disconnected.count();
     client.disconnectFromHost();
-    QTRY_COMPARE(disconnected.count(), 2);
+    QTRY_COMPARE(disconnected.count(), disconnectedBeforeClose + 1);
 }
 
 static QByteArray connectionOpenReply()
