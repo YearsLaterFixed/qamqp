@@ -532,7 +532,8 @@ void tst_QAMQPFlow::clientCallbackDestruction_data()
     QTest::addColumn<int>("action");
     const QStringList scenarios = {
         "writer-discard", "socket-error", "control-failure", "connection-error",
-        "connection-disconnected", "forced-close", "enqueue-failure", "bytes-written-failure"
+        "connection-disconnected", "forced-close", "peer-disconnect", "enqueue-failure",
+        "bytes-written-failure"
     };
     for (const QString &scenario : scenarios) {
         QTest::newRow((scenario + "-delete-client").toLatin1().constData()) << scenario << 0;
@@ -558,9 +559,10 @@ void tst_QAMQPFlow::clientCallbackDestruction()
     QVERIFY(queue);
     QVERIFY(exchange);
     QTcpServer server;
-    QVERIFY(connectControlWriter(*client, server));
+    auto *peer = connectControlWriter(*client, server);
+    QVERIFY(peer);
     auto *state = client->state();
-    auto *socket = static_cast<PartialWriteSocket *>(state->socket);
+    QPointer<PartialWriteSocket> socket = static_cast<PartialWriteSocket *>(state->socket);
     const bool discards = scenario == "writer-discard" || scenario == "socket-error" ||
                           scenario == "control-failure" || scenario == "reconnect-discard";
     if (discards) {
@@ -576,7 +578,8 @@ void tst_QAMQPFlow::clientCallbackDestruction()
     if (scenario == "reconnect-discard")
         socket->maximumWriteSize = 0;
     const QString trigger = discards ? "discard"
-        : scenario == "connection-disconnected" || scenario == "forced-close"
+        : scenario == "connection-disconnected" || scenario == "forced-close" ||
+          scenario == "peer-disconnect"
             ? "disconnected" : "error";
     QStringList events;
     int callbacks = 0;
@@ -612,6 +615,10 @@ void tst_QAMQPFlow::clientCallbackDestruction()
     } else if (scenario == "reconnect-discard") {
         expected << "discard";
         state->_q_connect();
+    } else if (scenario == "peer-disconnect") {
+        expected << "disconnected";
+        peer->disconnectFromHost();
+        QTRY_COMPARE(callbacks, 1);
     } else if (scenario == "enqueue-failure" || scenario == "bytes-written-failure") {
         expected << "disconnected" << "error";
         if (scenario == "enqueue-failure")
@@ -648,8 +655,12 @@ void tst_QAMQPFlow::clientCallbackDestruction()
         QVERIFY(client.isNull());
         QVERIFY(queue.isNull());
         QVERIFY(exchange.isNull());
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        QVERIFY(socket.isNull());
     } else {
         QVERIFY(client);
+        QVERIFY(socket);
+        QCOMPARE(socket->parent(), static_cast<QObject *>(client.data()));
         QCOMPARE(client->bufferedWriteBytes(), qlonglong(0));
     }
     delete client.data();

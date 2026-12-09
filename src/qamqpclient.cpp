@@ -27,24 +27,32 @@ static quint64 saturatingAdd(quint64 value, quint64 amount = 1)
     return amount > maximum - value ? maximum : value + amount;
 }
 
-static bool abortSocketSafely(QAmqpClient *client, QSslSocket *socket)
+template<typename Operation>
+static bool withSocketAlive(QAmqpClient *client, QSslSocket *socket, Operation operation)
 {
     QPointer<QAmqpClient> clientGuard(client);
     QPointer<QSslSocket> socketGuard(socket);
-    if (!socketGuard)
-        return false;
-
-    // abort() may emit disconnected synchronously, whose callbacks can delete the client.
-    socketGuard->setParent(nullptr);
-    socketGuard->abort();
-    if (!clientGuard) {
-        delete socketGuard.data();
-        return false;
+    // The outermost operation owns the detachment. Qt may still be using the
+    // socket after a direct callback returns, so destruction must be deferred.
+    const bool detach = socket && socket->parent() == client;
+    if (detach)
+        socket->setParent(nullptr);
+    if (clientGuard && socketGuard)
+        operation();
+    if (detach && socketGuard) {
+        if (clientGuard)
+            socketGuard->setParent(clientGuard.data());
+        else
+            socketGuard->deleteLater();
     }
 
-    if (socketGuard)
-        socketGuard->setParent(client);
-    return true;
+    return clientGuard && socketGuard;
+}
+
+static bool closeSocketSafely(QAmqpClient *client, QSslSocket *socket,
+                              void (QSslSocket::*operation)())
+{
+    return withSocketAlive(client, socket, [=] { (socket->*operation)(); });
 }
 
 template<typename Handler>
@@ -592,31 +600,33 @@ void QAmqpClientPrivate::_q_socketConnected()
 
 void QAmqpClientPrivate::_q_socketDisconnected()
 {
-    stopHeartbeatTimers();
-    pendingChannelCloses.clear();
     Q_Q(QAmqpClient);
-    QPointer<QAmqpClient> guard(q);
-    buffer.clear();
-    const qint64 discardedBytes = socketPendingBytes;
-    pendingWrites.clear();
-    controlWrites.clear();
-    inFlightWrites.clear();
-    bufferedControlBytes = 0;
-    if (controlWriteTimer)
-        controlWriteTimer->stop();
-    socketPendingBytes = 0;
-    releaseWriteBytes(discardedBytes);
-    if (discardedBytes > 0) {
-        writeQueueDiscards = saturatingAdd(writeQueueDiscards);
-        discardedWriteBytes = saturatingAdd(discardedWriteBytes, quint64(discardedBytes));
-        Q_EMIT q->writeQueueDiscarded(discardedBytes);
-        if (!guard)
-            return;
-    }
-    resetChannelState();
-    if (connected)
-        connected = false;
-    Q_EMIT q->disconnected();
+    withSocketAlive(q, socket, [this, q] {
+        QPointer<QAmqpClient> guard(q);
+        stopHeartbeatTimers();
+        pendingChannelCloses.clear();
+        buffer.clear();
+        const qint64 discardedBytes = socketPendingBytes;
+        pendingWrites.clear();
+        controlWrites.clear();
+        inFlightWrites.clear();
+        bufferedControlBytes = 0;
+        if (controlWriteTimer)
+            controlWriteTimer->stop();
+        socketPendingBytes = 0;
+        releaseWriteBytes(discardedBytes);
+        if (discardedBytes > 0) {
+            writeQueueDiscards = saturatingAdd(writeQueueDiscards);
+            discardedWriteBytes = saturatingAdd(discardedWriteBytes, quint64(discardedBytes));
+            Q_EMIT q->writeQueueDiscarded(discardedBytes);
+            if (!guard)
+                return;
+        }
+        resetChannelState();
+        if (connected)
+            connected = false;
+        Q_EMIT q->disconnected();
+    });
 }
 
 void QAmqpClientPrivate::_q_heartbeat()
@@ -649,7 +659,7 @@ void QAmqpClientPrivate::_q_checkHeartbeat()
     error = QAMQP::ConnectionForcedError;
     errorString = "AMQP receive heartbeat timeout";
     QPointer<QAmqpClient> guard(q);
-    if (!abortSocketSafely(q, socket) || !guard)
+    if (!closeSocketSafely(q, socket, &QSslSocket::abort) || !guard)
         return;
     scheduleReconnect(timeout > 0 ? timeout : 1000);
     Q_EMIT q->error(error);
@@ -688,7 +698,7 @@ void QAmqpClientPrivate::_q_socketError(QAbstractSocket::SocketError error)
     // are actively connected
     if (socket->state() == QAbstractSocket::ConnectedState ||
         socket->state() == QAbstractSocket::ConnectingState) {
-        if (!abortSocketSafely(q, socket) || !guard)
+        if (!closeSocketSafely(q, socket, &QSslSocket::abort) || !guard)
             return;
     }
 
@@ -985,7 +995,7 @@ void QAmqpClientPrivate::failControlWrite(const QString &reason)
     errorString = reason;
     if (controlWriteTimer)
         controlWriteTimer->stop();
-    if (!abortSocketSafely(q, socket) || !guard)
+    if (!closeSocketSafely(q, socket, &QSslSocket::abort) || !guard)
         return;
     scheduleReconnect(qMax(1000, timeout));
     Q_EMIT q->error(error);
@@ -1116,7 +1126,8 @@ void QAmqpClientPrivate::closeConnection()
 
     connected = false;
     cancelReconnect();
-    socket->disconnectFromHost();
+    Q_Q(QAmqpClient);
+    closeSocketSafely(q, socket, &QSslSocket::disconnectFromHost);
 }
 
 bool QAmqpClientPrivate::_q_method(const QAmqpMethodFrame &frame)
@@ -1188,7 +1199,7 @@ void QAmqpClientPrivate::start(const QAmqpMethodFrame &frame)
     if (!guard)
         return;
     if (!mechanisms.contains(mechanism)) {
-        socket->disconnectFromHost();
+        closeSocketSafely(q, socket, &QSslSocket::disconnectFromHost);
         return;
     }
 

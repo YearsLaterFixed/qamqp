@@ -14,7 +14,7 @@ QAmqpChannelPrivate::QAmqpChannelPrivate(QAmqpChannel *q)
     : channelNumber(0),
       opened(false),
       needOpen(true),
-    flowActive(true),
+      flowActive(true),
       prefetchSize(0),
       requestedPrefetchSize(0),
       prefetchCount(0),
