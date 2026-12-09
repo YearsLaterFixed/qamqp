@@ -1,6 +1,6 @@
 #include <QtTest/QtTest>
 /* Fork modifications Copyright (C) 2026 Fabian Suhr (YearsLaterFixed).
- * Modified: 2026-12-08. See LICENSING.md at repository root for inherited rights.
+ * Modified: 2026-12-09. See LICENSING.md at repository root for inherited rights.
  * Fork/Contact: https://github.com/YearsLaterFixed/qamqp */
 #include <QProcess>
 #include <QSslSocket>
@@ -9,6 +9,7 @@
 #include <QTimer>
 #include <QUuid>
 #include <limits>
+#include <functional>
 
 #include "qamqptestcase.h"
 #include "qamqpauthenticator.h"
@@ -26,6 +27,12 @@ private Q_SLOTS:
     void connectHostAddress();
     void connectDisconnect();
     void invalidAuthenticationMechanism();
+    void authenticatorOwnership();
+    void authenticatorNullInput_data();
+    void authenticatorNullInput();
+    void missingAuthenticatorFailsHandshake();
+    void authenticatorWriteCallback_data();
+    void authenticatorWriteCallback();
     void tune();
     void channelMaxNegotiation_data();
     void channelMaxNegotiation();
@@ -494,6 +501,152 @@ void tst_QAMQPClient::invalidAuthenticationMechanism()
     client.setAuth(new InvalidAuthenticator);
     client.connectToHost();
     QVERIFY(waitForSignal(&client, SIGNAL(disconnected())));
+}
+
+class TrackingAuthenticator : public QAmqpPlainAuthenticator
+{
+public:
+    explicit TrackingAuthenticator(int &destroyed) : destroyed(destroyed) {}
+    ~TrackingAuthenticator() override { ++destroyed; }
+    void write(QDataStream &stream) override
+    {
+        QAmqpPlainAuthenticator::write(stream);
+        if (onWrite)
+            onWrite();
+    }
+    std::function<void()> onWrite;
+private:
+    int &destroyed;
+};
+
+void tst_QAMQPClient::authenticatorOwnership()
+{
+    int firstDestroyed = 0, secondDestroyed = 0;
+    {
+        QAmqpClient client;
+        auto *first = new TrackingAuthenticator(firstDestroyed);
+        client.setAuth(first);
+        client.setAuth(client.auth());
+        QCOMPARE(client.auth(), first);
+        QCOMPARE(firstDestroyed, 0);
+        client.setAuth(new TrackingAuthenticator(secondDestroyed));
+        QCOMPARE(firstDestroyed, 1);
+        QCOMPARE(secondDestroyed, 0);
+    }
+    QCOMPARE(firstDestroyed, 1);
+    QCOMPARE(secondDestroyed, 1);
+}
+
+void tst_QAMQPClient::authenticatorNullInput_data()
+{
+    QTest::addColumn<bool>("custom");
+    QTest::newRow("default") << false;
+    QTest::newRow("custom") << true;
+}
+
+void tst_QAMQPClient::authenticatorNullInput()
+{
+    QFETCH(bool, custom);
+    int destroyed = 0;
+    ReconnectTestClient client;
+    if (custom)
+        client.setAuth(new TrackingAuthenticator(destroyed));
+    QAmqpAuthenticator *installed = client.auth();
+    QTest::ignoreMessage(QtWarningMsg, "QAmqpClient::setAuth: null authenticator rejected");
+    client.setAuth(nullptr);
+    QCOMPARE(client.auth(), installed);
+    QCOMPARE(destroyed, 0);
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+    client.connectToHost(QHostAddress::LocalHost, server.serverPort());
+    QTRY_VERIFY(server.hasPendingConnections());
+    QTcpSocket *peer = server.nextPendingConnection();
+    QVERIFY(peer);
+    QTRY_VERIFY(peer->bytesAvailable() >= 8);
+    peer->read(8);
+    QAmqpMethodFrame start(QAmqpFrame::Connection, QAmqpClientPrivate::miStart);
+    QByteArray arguments;
+    QDataStream stream(&arguments, QIODevice::WriteOnly);
+    stream << quint8(0) << quint8(9) << QAmqpTable();
+    QAmqpFrame::writeAmqpField(stream, QAmqpMetaType::LongString, "AMQPLAIN");
+    QAmqpFrame::writeAmqpField(stream, QAmqpMetaType::LongString, "en_US");
+    start.setArguments(arguments);
+    client.state()->start(start);
+    QTRY_VERIFY(peer->bytesAvailable() > 0);
+    QDataStream response(peer->readAll());
+    QAmqpMethodFrame reply;
+    response >> reply;
+    QCOMPARE(response.status(), QDataStream::Ok);
+    QCOMPARE(reply.id(), qint16(QAmqpClientPrivate::miStartOk));
+    QDataStream fields(reply.arguments());
+    QAmqpTable properties;
+    fields >> properties;
+    QCOMPARE(QAmqpFrame::readAmqpField(fields, QAmqpMetaType::ShortString).toString(),
+             QString("AMQPLAIN"));
+}
+
+void tst_QAMQPClient::missingAuthenticatorFailsHandshake()
+{
+    ReconnectTestClient client;
+    client.state()->authenticator.clear();
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+    client.connectToHost(QHostAddress::LocalHost, server.serverPort());
+    QTRY_VERIFY(server.hasPendingConnections());
+    QTcpSocket *peer = server.nextPendingConnection();
+    QVERIFY(peer);
+    QTRY_VERIFY(peer->bytesAvailable() >= 8);
+    peer->read(8);
+    for (bool startOk : {false, true}) {
+        QTest::ignoreMessage(QtWarningMsg, "QAmqpClient: no authenticator configured");
+        if (startOk)
+            client.state()->startOk();
+        else
+            client.state()->start(QAmqpMethodFrame(QAmqpFrame::Connection,
+                                                  QAmqpClientPrivate::miStart));
+        QTRY_VERIFY(peer->bytesAvailable() > 0);
+        QDataStream response(peer->readAll());
+        QAmqpMethodFrame reply;
+        response >> reply;
+        QCOMPARE(response.status(), QDataStream::Ok);
+        QCOMPARE(reply.id(), qint16(QAmqpClientPrivate::miClose));
+        QDataStream fields(reply.arguments());
+        quint16 code = 0;
+        fields >> code;
+        QCOMPARE(code, quint16(QAMQP::AccessRefusedError));
+    }
+}
+
+void tst_QAMQPClient::authenticatorWriteCallback_data()
+{
+    QTest::addColumn<bool>("destroyClient");
+    QTest::newRow("replace-authenticator") << false;
+    QTest::newRow("delete-client") << true;
+}
+
+void tst_QAMQPClient::authenticatorWriteCallback()
+{
+    QFETCH(bool, destroyClient);
+    int firstDestroyed = 0, secondDestroyed = 0, callbacks = 0;
+    QObject owner;
+    QPointer<ReconnectTestClient> client = new ReconnectTestClient;
+    client->setParent(&owner);
+    auto *authenticator = new TrackingAuthenticator(firstDestroyed);
+    authenticator->onWrite = [&] {
+        ++callbacks;
+        if (destroyClient)
+            delete client.data();
+        else
+            client->setAuth(new TrackingAuthenticator(secondDestroyed));
+        QCOMPARE(firstDestroyed, 0);
+    };
+    client->setAuth(authenticator);
+    client->state()->startOk();
+    QCOMPARE(callbacks, 1);
+    QCOMPARE(firstDestroyed, 1);
+    QCOMPARE(client.isNull(), destroyClient);
+    delete client.data();
+    QCOMPARE(secondDestroyed, destroyClient ? 0 : 1);
 }
 
 void tst_QAMQPClient::autoReconnect()

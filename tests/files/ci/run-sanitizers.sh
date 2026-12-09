@@ -21,14 +21,19 @@ cmake --build "$work/library" -j2
 export ASAN_OPTIONS=detect_leaks=1:halt_on_error=1
 export UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1
 export LD_LIBRARY_PATH="$work/library${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-for suite in qamqpparser qamqpflow; do
+for suite in qamqpparser qamqpflow qamqpclient; do
   mkdir -p "$work/$suite"
   (
     cd "$work/$suite"
     qmake "$root/tests/auto/$suite/$suite.pro" "LIBS+=-L$work/library" \
       "QMAKE_CXXFLAGS+=$flags" "QMAKE_LFLAGS+=-fsanitize=address,undefined"
     make -j2
-    "./tst_$suite"
+    if [ "$suite" = qamqpclient ]; then
+      ./tst_qamqpclient authenticatorOwnership authenticatorNullInput \
+        missingAuthenticatorFailsHandshake authenticatorWriteCallback
+    else
+      "./tst_$suite"
+    fi
   )
 done
-echo 'AddressSanitizer/UndefinedBehaviorSanitizer parser and flow gates: PASS'
+echo 'AddressSanitizer/UndefinedBehaviorSanitizer parser, flow and authenticator gates: PASS'
