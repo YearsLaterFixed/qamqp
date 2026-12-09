@@ -493,7 +493,7 @@ void tst_QAMQPFlow::channelCallbackDestruction()
             QAmqpFrame::writeAmqpField(out, QAmqpMetaType::ShortString, "test close");
             out << quint16(0) << quint16(0);
         }
-        if (notification == "error")
+        if (notification == "error" || notification == "closed")
             expected << "error";
         expected << "closed";
     }

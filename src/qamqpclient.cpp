@@ -27,6 +27,26 @@ static quint64 saturatingAdd(quint64 value, quint64 amount = 1)
     return amount > maximum - value ? maximum : value + amount;
 }
 
+static bool abortSocketSafely(QAmqpClient *client, QSslSocket *socket)
+{
+    QPointer<QAmqpClient> clientGuard(client);
+    QPointer<QSslSocket> socketGuard(socket);
+    if (!socketGuard)
+        return false;
+
+    // abort() may emit disconnected synchronously, whose callbacks can delete the client.
+    socketGuard->setParent(nullptr);
+    socketGuard->abort();
+    if (!clientGuard) {
+        delete socketGuard.data();
+        return false;
+    }
+
+    if (socketGuard)
+        socketGuard->setParent(client);
+    return true;
+}
+
 template<typename Handler>
 static QList<QPair<Handler *, QPointer<QObject>>> guardedFrameHandlers(
     const QList<Handler *> &handlers, QAmqpClient *client)
@@ -629,8 +649,7 @@ void QAmqpClientPrivate::_q_checkHeartbeat()
     error = QAMQP::ConnectionForcedError;
     errorString = "AMQP receive heartbeat timeout";
     QPointer<QAmqpClient> guard(q);
-    socket->abort();
-    if (!guard)
+    if (!abortSocketSafely(q, socket) || !guard)
         return;
     scheduleReconnect(timeout > 0 ? timeout : 1000);
     Q_EMIT q->error(error);
@@ -669,8 +688,7 @@ void QAmqpClientPrivate::_q_socketError(QAbstractSocket::SocketError error)
     // are actively connected
     if (socket->state() == QAbstractSocket::ConnectedState ||
         socket->state() == QAbstractSocket::ConnectingState) {
-        socket->abort();
-        if (!guard)
+        if (!abortSocketSafely(q, socket) || !guard)
             return;
     }
 
@@ -967,8 +985,7 @@ void QAmqpClientPrivate::failControlWrite(const QString &reason)
     errorString = reason;
     if (controlWriteTimer)
         controlWriteTimer->stop();
-    socket->abort();
-    if (!guard)
+    if (!abortSocketSafely(q, socket) || !guard)
         return;
     scheduleReconnect(qMax(1000, timeout));
     Q_EMIT q->error(error);
