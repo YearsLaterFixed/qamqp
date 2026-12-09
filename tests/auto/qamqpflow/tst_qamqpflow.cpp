@@ -468,7 +468,7 @@ void tst_QAMQPFlow::channelCallbackDestruction()
                      [&](bool) { notify("flow-changed"); });
     QObject::connect(channel, &QAmqpChannel::paused, &owner, [&] { notify("paused"); });
     QObject::connect(channel, &QAmqpChannel::resumed, &owner, [&] { notify("resumed"); });
-    QObject::connect(channel, &QAmqpChannel::error, &owner,
+    QObject::connect(channel, QOverload<QAMQP::Error>::of(&QAmqpChannel::error), &owner,
                      [&](QAMQP::Error) { notify("error"); });
     const qint16 method = notification == "opened" ? QAmqpChannelPrivate::miOpenOk
         : notification == "flow-changed" || notification == "paused" || notification == "resumed"
