@@ -1,6 +1,6 @@
 #include <QTimer>
 /* Fork modifications Copyright (C) 2026 Fabian Suhr (YearsLaterFixed).
- * Modified: 2026-11-04. Upstream: https://github.com/mbroadst/qamqp
+ * Modified: 2026-12-08. Upstream: https://github.com/mbroadst/qamqp
  * Fork/Contact: https://github.com/YearsLaterFixed/qamqp
  * See LICENSING.md at repository root for inherited rights and notices. */
 #include <QBuffer>
@@ -9,6 +9,7 @@
 #include <QSslSocket>
 #include <QtEndian>
 #include <limits.h>
+#include <limits>
 
 #include "qamqpglobal.h"
 #include "qamqpexchange.h"
@@ -20,6 +21,12 @@
 #include "qamqpclient_p.h"
 #include "qamqpclient.h"
 
+static quint64 saturatingAdd(quint64 value, quint64 amount = 1)
+{
+    const quint64 maximum = (std::numeric_limits<quint64>::max)();
+    return amount > maximum - value ? maximum : value + amount;
+}
+
 QAmqpClientPrivate::QAmqpClientPrivate(QAmqpClient *q)
     : port(AMQP_PORT),
       host(AMQP_HOST),
@@ -29,6 +36,16 @@ QAmqpClientPrivate::QAmqpClientPrivate(QAmqpClient *q)
       timeout(0),
       connecting(false),
       useSsl(false),
+      reconnectAllowed(true),
+      reconnectPending(false),
+      reconnectNotified(false),
+      reconnectDelay(0),
+      reconnectGeneration(0),
+      reconnectAttempt(0),
+      reconnectAttempts(0),
+      writeQueueOverflows(0),
+      writeQueueDiscards(0),
+      discardedWriteBytes(0),
       socket(0),
     bufferedWriteBytes(0),
     socketPendingBytes(0),
@@ -68,7 +85,7 @@ void QAmqpClientPrivate::init()
     });
     reconnectTimer = new QTimer(q);
     reconnectTimer->setSingleShot(true);
-    QObject::connect(reconnectTimer, SIGNAL(timeout()), q, SLOT(_q_connect()));
+    QObject::connect(reconnectTimer, &QTimer::timeout, q, [this] { reconnect(); });
 
     // no default credentials: callers must explicitly configure a username/password
     // (or a custom QAmqpAuthenticator) before connecting
@@ -429,10 +446,63 @@ bool QAmqpClientPrivate::parseConnectionString(const QString &uri)
     return true;
 }
 
-void QAmqpClientPrivate::_q_connect()
+void QAmqpClientPrivate::cancelReconnect()
 {
     if (reconnectTimer)
         reconnectTimer->stop();
+    reconnectPending = false;
+    reconnectDelay = 0;
+    ++reconnectGeneration;
+}
+
+void QAmqpClientPrivate::scheduleReconnect(int delay)
+{
+    if (!autoReconnect || !reconnectAllowed || !reconnectTimer || reconnectPending)
+        return;
+    Q_Q(QAmqpClient);
+    reconnectPending = true;
+    reconnectNotified = false;
+    reconnectDelay = qMax(0, delay);
+    const quint64 generation = ++reconnectGeneration;
+    reconnectTimer->start(reconnectDelay);
+    // Keep diagnostic callbacks outside decoder, socket-error and writer stacks.
+    QTimer::singleShot(0, q, [this, generation] { notifyReconnectScheduled(generation); });
+}
+
+void QAmqpClientPrivate::notifyReconnectScheduled(quint64 generation)
+{
+    if (!reconnectPending || reconnectNotified || generation != reconnectGeneration)
+        return;
+    Q_Q(QAmqpClient);
+    reconnectNotified = true;
+    Q_EMIT q->reconnectScheduled(saturatingAdd(reconnectAttempt), reconnectDelay);
+}
+
+void QAmqpClientPrivate::reconnect()
+{
+    Q_Q(QAmqpClient);
+    if (!autoReconnect || !reconnectAllowed || !reconnectPending)
+        return;
+    const quint64 scheduledGeneration = reconnectGeneration;
+    QPointer<QAmqpClient> guard(q);
+    notifyReconnectScheduled(scheduledGeneration);
+    if (!guard || !reconnectPending || scheduledGeneration != reconnectGeneration)
+        return;
+    const int delay = reconnectDelay;
+    cancelReconnect();
+    const quint64 attemptGeneration = reconnectGeneration;
+    reconnectAttempt = saturatingAdd(reconnectAttempt);
+    reconnectAttempts = saturatingAdd(reconnectAttempts);
+    Q_EMIT q->reconnectAttemptStarted(reconnectAttempt, delay);
+    if (!guard || !autoReconnect || !reconnectAllowed ||
+        attemptGeneration != reconnectGeneration)
+        return;
+    _q_connect();
+}
+
+void QAmqpClientPrivate::_q_connect()
+{
+    cancelReconnect();
     if (socket->state() != QAbstractSocket::UnconnectedState) {
         qAmqpDebug() << Q_FUNC_INFO << "socket already connected, disconnecting..";
         _q_disconnect();
@@ -458,8 +528,7 @@ void QAmqpClientPrivate::_q_connect()
 void QAmqpClientPrivate::_q_disconnect()
 {
     stopHeartbeatTimers();
-    if (reconnectTimer)
-        reconnectTimer->stop();
+    cancelReconnect();
     if (socket->state() == QAbstractSocket::UnconnectedState) {
         qAmqpDebug() << Q_FUNC_INFO << "already disconnected";
         return;
@@ -474,8 +543,7 @@ void QAmqpClientPrivate::_q_socketConnected()
 {
     stopHeartbeatTimers();
     closed = false;
-    if (reconnectTimer)
-        reconnectTimer->stop();
+    cancelReconnect();
     if(reconnectFixedTimeout == false)
         timeout = 0;
     char header[8] = {'A', 'M', 'Q', 'P', 0, 0, 9, 1};
@@ -497,8 +565,11 @@ void QAmqpClientPrivate::_q_socketDisconnected()
         controlWriteTimer->stop();
     socketPendingBytes = 0;
     releaseWriteBytes(discardedBytes);
-    if (discardedBytes > 0)
+    if (discardedBytes > 0) {
+        writeQueueDiscards = saturatingAdd(writeQueueDiscards);
+        discardedWriteBytes = saturatingAdd(discardedWriteBytes, quint64(discardedBytes));
         Q_EMIT q->writeQueueDiscarded(discardedBytes);
+    }
     resetChannelState();
     if (connected)
         connected = false;
@@ -538,8 +609,7 @@ void QAmqpClientPrivate::_q_checkHeartbeat()
     socket->abort();
     if (!guard)
         return;
-    if (autoReconnect && reconnectTimer && !reconnectTimer->isActive())
-        reconnectTimer->start(timeout > 0 ? timeout : 1000);
+    scheduleReconnect(timeout > 0 ? timeout : 1000);
     Q_EMIT q->error(error);
 }
 
@@ -579,10 +649,7 @@ void QAmqpClientPrivate::_q_socketError(QAbstractSocket::SocketError error)
 
     errorString = socket->errorString();
 
-    if (autoReconnect && reconnectTimer) {
-        qAmqpDebug() << "trying to reconnect after: " << timeout << "ms";
-        reconnectTimer->start(timeout);
-    }
+    scheduleReconnect(timeout);
 }
 
 void QAmqpClientPrivate::_q_readyRead()
@@ -726,6 +793,7 @@ bool QAmqpClientPrivate::reserveWriteBytes(qint64 bytes)
 {
     if (!canReserveWriteBytes(bufferedWriteBytes, bytes, maxWriteQueueBytes)) {
         Q_Q(QAmqpClient);
+        writeQueueOverflows = saturatingAdd(writeQueueOverflows);
         Q_EMIT q->writeQueueOverflow(bytes);
         return false;
     }
@@ -793,6 +861,7 @@ bool QAmqpClientPrivate::enqueueWrite(const QByteArray &data, qint64 reservedByt
         if (extraBytes > 0 &&
             !canReserveWriteBytes(bufferedWriteBytes, extraBytes, maxWriteQueueBytes)) {
             Q_Q(QAmqpClient);
+            writeQueueOverflows = saturatingAdd(writeQueueOverflows);
             Q_EMIT q->writeQueueOverflow(actualBytes);
             return false;
         }
@@ -850,8 +919,7 @@ void QAmqpClientPrivate::failControlWrite(const QString &reason)
     if (controlWriteTimer)
         controlWriteTimer->stop();
     socket->abort();
-    if (autoReconnect && reconnectTimer)
-        reconnectTimer->start(qMax(1000, timeout));
+    scheduleReconnect(qMax(1000, timeout));
     Q_EMIT q->error(error);
 }
 
@@ -972,8 +1040,7 @@ void QAmqpClientPrivate::closeConnection()
     qAmqpDebug("AMQP: closing connection");
 
     connected = false;
-    if (reconnectTimer)
-        reconnectTimer->stop();
+    cancelReconnect();
     socket->disconnectFromHost();
 }
 
@@ -1087,6 +1154,8 @@ void QAmqpClientPrivate::openOk(const QAmqpMethodFrame &frame)
     Q_Q(QAmqpClient);
     Q_UNUSED(frame)
     qAmqpDebug("-> connection#openOk()");
+    cancelReconnect();
+    reconnectAttempt = 0;
     connected = true;
     Q_EMIT q->connected();
 }
@@ -1121,10 +1190,7 @@ void QAmqpClientPrivate::close(const QAmqpMethodFrame &frame)
         // if it was a force disconnect, simulate receiving a closeOk
         if (checkError == QAMQP::ConnectionForcedError) {
           closeConnection();
-          if (autoReconnect) {
-            qAmqpDebug() << "trying to reconnect after: " << timeout << "ms";
-            QTimer::singleShot(timeout, q, SLOT(_q_connect()));
-          }
+          scheduleReconnect(timeout);
 
           return;
         }
@@ -1237,6 +1303,8 @@ QAmqpClient::QAmqpClient(QAmqpClientPrivate *dd, QObject *parent)
 QAmqpClient::~QAmqpClient()
 {
     Q_D(QAmqpClient);
+    d->reconnectAllowed = false;
+    d->cancelReconnect();
     if (d->connected)
         d->_q_disconnect();
 }
@@ -1405,6 +1473,8 @@ void QAmqpClient::setAutoReconnect(bool value, int timeout)
 {
     Q_D(QAmqpClient);
     d->autoReconnect = value;
+    if (!value)
+        d->cancelReconnect();
 
     if((value == true) && (timeout > 0))
     {
@@ -1416,6 +1486,30 @@ void QAmqpClient::setAutoReconnect(bool value, int timeout)
         d->timeout = 0;
         d->reconnectFixedTimeout = false;
     }
+}
+
+bool QAmqpClient::isReconnectScheduled() const
+{
+    Q_D(const QAmqpClient);
+    return d->reconnectPending;
+}
+
+int QAmqpClient::scheduledReconnectDelay() const
+{
+    Q_D(const QAmqpClient);
+    return d->reconnectDelay;
+}
+
+quint64 QAmqpClient::reconnectAttempt() const
+{
+    Q_D(const QAmqpClient);
+    return d->reconnectAttempt;
+}
+
+quint64 QAmqpClient::reconnectAttemptCount() const
+{
+    Q_D(const QAmqpClient);
+    return d->reconnectAttempts;
 }
 
 qint32 QAmqpClient::channelMax() const
@@ -1495,6 +1589,24 @@ qlonglong QAmqpClient::bufferedWriteBytes() const
 {
     Q_D(const QAmqpClient);
     return d->bufferedWriteBytes;
+}
+
+quint64 QAmqpClient::writeQueueOverflowCount() const
+{
+    Q_D(const QAmqpClient);
+    return d->writeQueueOverflows;
+}
+
+quint64 QAmqpClient::writeQueueDiscardCount() const
+{
+    Q_D(const QAmqpClient);
+    return d->writeQueueDiscards;
+}
+
+quint64 QAmqpClient::discardedWriteBytes() const
+{
+    Q_D(const QAmqpClient);
+    return d->discardedWriteBytes;
 }
 
 int QAmqpClient::writeTimeout() const
@@ -1583,6 +1695,7 @@ void QAmqpClient::connectToHost(const QString &uri)
 {
     Q_D(QAmqpClient);
     if (uri.isEmpty()) {
+        d->reconnectAllowed = true;
         d->_q_connect();
         return;
     }
@@ -1593,6 +1706,7 @@ void QAmqpClient::connectToHost(const QString &uri)
         Q_EMIT error(d->error);
         return;
     }
+    d->reconnectAllowed = true;
     d->_q_connect();
 }
 
@@ -1601,18 +1715,21 @@ void QAmqpClient::connectToHost(const QHostAddress &address, quint16 port)
     Q_D(QAmqpClient);
     d->host = address.toString();
     d->port = port;
+    d->reconnectAllowed = true;
     d->_q_connect();
 }
 
 void QAmqpClient::disconnectFromHost()
 {
     Q_D(QAmqpClient);
+    d->reconnectAllowed = false;
     d->_q_disconnect();
 }
 
 void QAmqpClient::abort()
 {
     Q_D(QAmqpClient);
+    d->reconnectAllowed = false;
     d->closeConnection();
 }
 

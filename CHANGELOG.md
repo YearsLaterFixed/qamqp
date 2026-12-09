@@ -1,5 +1,16 @@
 # QAMQP 1.0.1 (unreleased)
 
+- Added separate scheduled/started automatic-reconnect notifications, effective
+  delay/pending-state getters, a one-based recovery-episode index and a lifetime
+  automatic-attempt count. Episodes reset at AMQP open, not TCP connect.
+- Centralized existing retry paths with cancellation and callback lifetime
+  guards, preserving fixed/increasing delays without adding jitter. Disabling
+  reconnect or explicitly disconnecting no longer leaves a stale retry active.
+- Added saturating lifetime writer pressure/discard event counts and discarded
+  writer-byte totals, updated before existing notifications. Deferred-publish
+  reservations and explicit exchange cancellation are not transport discards.
+- Documented per-stream transport/declaration/binding/consumption milestones
+  separately from application-state recovery.
 - Added `QAmqpQueue::discardedMessageCount()` and its `OverflowReason` overload
   for lifetime total/per-reason discard diagnostics. Counts update before the
   existing signal, saturate independently at the maximum unsigned 64-bit value,
