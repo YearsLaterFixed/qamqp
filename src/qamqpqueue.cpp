@@ -1,6 +1,6 @@
 #include <QCoreApplication>
 /* Fork modifications Copyright (C) 2026 Fabian Suhr (YearsLaterFixed).
- * Modified: 2026-12-08. Upstream: https://github.com/mbroadst/qamqp
+ * Modified: 2026-12-09. Upstream: https://github.com/mbroadst/qamqp
  * Fork/Contact: https://github.com/YearsLaterFixed/qamqp
  * See LICENSING.md at repository root for inherited rights and notices. */
 #include <QDebug>
@@ -187,9 +187,10 @@ void QAmqpQueuePrivate::_q_content(const QAmqpContentFrame &frame)
     if (!isAcceptableBodySize(frame.bodySize())) {
         qAmqpDebug() << Q_FUNC_INFO << "rejecting message, declared body size out of range:"
                      << frame.bodySize();
-        if (frame.bodySize() > AMQP_MESSAGE_MAX && currentMessage.isValid())
-            discardMessage(currentMessage.d->deliveryTag, QAmqpQueue::MessageSizeLimitExceeded);
+        const qlonglong deliveryTag = currentMessage.d->deliveryTag;
         currentMessage = QAmqpMessage();
+        if (frame.bodySize() > AMQP_MESSAGE_MAX)
+            discardMessage(deliveryTag, QAmqpQueue::MessageSizeLimitExceeded);
         return;
     }
 
@@ -199,12 +200,14 @@ void QAmqpQueuePrivate::_q_content(const QAmqpContentFrame &frame)
     if (int(discardReason) >= 0) {
         discardingMessage = true;
         discardedDeliveryTag = currentMessage.d->deliveryTag;
-        discardMessage(discardedDeliveryTag, discardReason);
+        const qlonglong deliveryTag = discardedDeliveryTag;
         if (currentMessage.d->leftSize == 0) {
             currentMessage = QAmqpMessage();
             discardingMessage = false;
             discardedDeliveryTag = 0;
         }
+        // A direct callback may destroy this queue or its parent client.
+        discardMessage(deliveryTag, discardReason);
         return;
     }
 

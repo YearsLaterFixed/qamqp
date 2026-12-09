@@ -1,5 +1,12 @@
 # QAMQP 1.0.1
 
+- Made discard notification and frame dispatch safe against direct callbacks
+  destroying queues, sibling handlers or the client; covered deferred deletion
+  and authenticator lifetime regressions with ASan/UBSan gates.
+- Documented exclusive `setAuth()` ownership and borrowed `auth()` access.
+  Null input now warns and preserves the installed authenticator; reinstalling
+  the same pointer is a no-op. Active authentication callbacks retain ownership
+  until return, and missing internal authenticators fail the handshake safely.
 - Corrected AMQP table numeric, floating-point and void encoding, and reject
   unsupported values or unsigned integers above the signed 64-bit maximum.
   Invalid publish headers report `EncodingFailed` without reserving writes.

@@ -127,8 +127,9 @@ Qt/toolchain target, never substituted across Qt majors.
 Libabigail compares the public-header ABI, including existing virtual interfaces,
 while permitting added symbols and excluding private implementation types.
 Symbol selection covers QAMQP APIs, not incidental Qt/STL template exports.
-Compiler-emitted `QList<QAmqpExchangePrivate::PendingPublish>` methods are
-explicitly excluded; the private element name alone does not make them public API.
+Compiler-emitted `QList<QAmqpExchangePrivate::PendingPublish>` and Qt-internal
+`QHashPrivate` methods are explicitly excluded; a QAMQP template argument alone
+does not make a Qt implementation helper public library API.
 Separate probes compare public object sizes/alignment. Export reports check all
 new diagnostic getters/signals, and header diffs are retained for review.
 A distinct old-API source is compiled and linked only against installed 1.0.0.
@@ -147,8 +148,9 @@ of compatibility across Qt majors, compilers or unrelated platforms.
 - Run every parser/flow case on Qt 5 and Qt 6.
 - Run all four broker suites on the disposable TLS-enabled broker. The client
   suite restarts that broker; do not point it at a shared service.
-- Run parser/flow with AddressSanitizer and UndefinedBehaviorSanitizer, including
-  leak detection. A sanitizer report is a failure, not a suppressible test result
+- Run parser/flow and the broker-independent client authenticator ownership,
+  null-input and callback tests with AddressSanitizer and UndefinedBehaviorSanitizer,
+  including leak detection. A sanitizer report is a failure, not a suppressible test result
   unless a narrowly documented third-party issue is independently established.
 - Run at least 100 multi-channel connect/redeclare/rebind/reconsume/delivery
   cycles. Record elapsed time, cycle count, traffic and final buffer/object

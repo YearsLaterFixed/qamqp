@@ -81,6 +81,9 @@ cat > "$work/public-api.suppr" <<'SUPPRESS'
 # Compiler-emitted QList methods for private deferred publishes are not public ABI.
 [suppress_function]
   name_regexp = ^QList<QAmqpExchangePrivate::PendingPublish>::
+# Qt's internal hash-storage helpers are not QAMQP API either.
+[suppress_function]
+  name_regexp = ^QHashPrivate::
 [suppress_variable]
   symbol_name_not_regexp = QAmqp|QAMQP
 SUPPRESS

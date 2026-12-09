@@ -1,6 +1,6 @@
 #include <QTimer>
 /* Fork modifications Copyright (C) 2026 Fabian Suhr (YearsLaterFixed).
- * Modified: 2026-12-08. Upstream: https://github.com/mbroadst/qamqp
+ * Modified: 2026-12-09. Upstream: https://github.com/mbroadst/qamqp
  * Fork/Contact: https://github.com/YearsLaterFixed/qamqp
  * See LICENSING.md at repository root for inherited rights and notices. */
 #include <QBuffer>
@@ -25,6 +25,20 @@ static quint64 saturatingAdd(quint64 value, quint64 amount = 1)
 {
     const quint64 maximum = (std::numeric_limits<quint64>::max)();
     return amount > maximum - value ? maximum : value + amount;
+}
+
+template<typename Handler>
+static QList<QPair<Handler *, QPointer<QObject>>> guardedFrameHandlers(
+    const QList<Handler *> &handlers, QAmqpClient *client)
+{
+    QList<QPair<Handler *, QPointer<QObject>>> guarded;
+    for (Handler *handler : handlers) {
+        QObject *owner = client;
+        if (QAmqpChannelPrivate *channel = dynamic_cast<QAmqpChannelPrivate *>(handler))
+            owner = channel->q_func();
+        guarded.append(qMakePair(handler, QPointer<QObject>(owner)));
+    }
+    return guarded;
 }
 
 QAmqpClientPrivate::QAmqpClientPrivate(QAmqpClient *q)
@@ -655,6 +669,7 @@ void QAmqpClientPrivate::_q_socketError(QAbstractSocket::SocketError error)
 void QAmqpClientPrivate::_q_readyRead()
 {
     Q_Q(QAmqpClient);
+    QPointer<QAmqpClient> guard(q);
     if (lastReceived.isValid() && socket->bytesAvailable() > 0 && !closed)
         lastReceived.restart();
     
@@ -682,7 +697,7 @@ void QAmqpClientPrivate::_q_readyRead()
             return;
         }
 
-        QDataStream streamB(&buffer, QIODevice::ReadOnly);
+        QDataStream streamB(buffer);
         if (closed && type != QAmqpFrame::Method)
             continue;
         switch (static_cast<QAmqpFrame::FrameType>(type)) {
@@ -695,6 +710,8 @@ void QAmqpClientPrivate::_q_readyRead()
                     frame.methodClass() == QAmqpFrame::Connection && frame.id() == miCloseOk &&
                     frame.arguments().isEmpty())
                     closeOk(frame);
+                if (!guard)
+                    return;
                 continue;
             }
             if (!validateDecodedFrame(frame, streamB.status(), payloadSize)) {
@@ -706,8 +723,8 @@ void QAmqpClientPrivate::_q_readyRead()
             if (frame.methodClass() == QAmqpFrame::Connection) {
                 _q_method(frame);
             } else {
-                const QList<QAmqpMethodFrameHandler *> handlers =
-                    methodHandlersByChannel.value(frame.channel());
+                const auto handlers = guardedFrameHandlers(
+                    methodHandlersByChannel.value(frame.channel()), q);
                 const bool expectedCloseReply = frame.methodClass() == QAmqpFrame::Channel &&
                     frame.id() == QAmqpChannelPrivate::miCloseOk && frame.arguments().isEmpty() &&
                     pendingChannelCloses.remove(frame.channel()) > 0;
@@ -717,8 +734,12 @@ void QAmqpClientPrivate::_q_readyRead()
                     close(QAMQP::ChannelError, "method frame references unknown channel");
                     return;
                 }
-                foreach (QAmqpMethodFrameHandler *methodHandler, handlers)
-                    methodHandler->_q_method(frame);
+                for (const auto &handler : handlers) {
+                    if (!guard)
+                        return;
+                    if (handler.second)
+                        handler.first->_q_method(frame);
+                }
             }
         }
             break;
@@ -730,15 +751,19 @@ void QAmqpClientPrivate::_q_readyRead()
                 close(QAMQP::FrameError, "invalid content header");
                 return;
             }
-            const QList<QAmqpContentFrameHandler *> handlers =
-                contentHandlerByChannel.value(frame.channel());
+            const auto handlers = guardedFrameHandlers(
+                contentHandlerByChannel.value(frame.channel()), q);
             if (handlers.isEmpty()) {
                 close(QAMQP::ChannelError, "channel number must be greater than zero");
                 return;
             }
 
-            foreach (QAmqpContentFrameHandler *methodHandler, handlers)
-                methodHandler->_q_content(frame);
+            for (const auto &handler : handlers) {
+                if (!guard)
+                    return;
+                if (handler.second)
+                    handler.first->_q_content(frame);
+            }
         }
             break;
         case QAmqpFrame::Body:
@@ -749,15 +774,19 @@ void QAmqpClientPrivate::_q_readyRead()
                 close(QAMQP::FrameError, "invalid content body");
                 return;
             }
-            const QList<QAmqpContentBodyFrameHandler *> handlers =
-                bodyHandlersByChannel.value(frame.channel());
+            const auto handlers = guardedFrameHandlers(
+                bodyHandlersByChannel.value(frame.channel()), q);
             if (handlers.isEmpty()) {
                 close(QAMQP::ChannelError, "channel number must be greater than zero");
                 return;
             }
 
-            foreach (QAmqpContentBodyFrameHandler *methodHandler, handlers)
-                methodHandler->_q_body(frame);
+            for (const auto &handler : handlers) {
+                if (!guard)
+                    return;
+                if (handler.second)
+                    handler.first->_q_body(frame);
+            }
         }
             break;
         case QAmqpFrame::Heartbeat:
@@ -778,6 +807,8 @@ void QAmqpClientPrivate::_q_readyRead()
             close(QAMQP::FrameError, "invalid frame type");
             return;
         }
+        if (!guard)
+            return;
     }
 }
 
@@ -1084,6 +1115,14 @@ bool QAmqpClientPrivate::_q_method(const QAmqpMethodFrame &frame)
 
 void QAmqpClientPrivate::start(const QAmqpMethodFrame &frame)
 {
+    Q_Q(QAmqpClient);
+    QPointer<QAmqpClient> guard(q);
+    const QSharedPointer<QAmqpAuthenticator> auth = authenticator;
+    if (!auth) {
+        qWarning("QAmqpClient: no authenticator configured");
+        close(QAMQP::AccessRefusedError, "no authenticator configured");
+        return;
+    }
     QByteArray data = frame.arguments();
     QDataStream stream(&data, QIODevice::ReadOnly);
 
@@ -1101,7 +1140,10 @@ void QAmqpClientPrivate::start(const QAmqpMethodFrame &frame)
     qAmqpDebug("-> connection#start( version_major=%d, version_minor=%d, mechanisms=(%s), locales=%s )",
            version_major, version_minor, qPrintable(mechanisms.join(",")), qPrintable(locales));
 
-    if (!mechanisms.contains(authenticator->type())) {
+    const QString mechanism = auth->type();
+    if (!guard)
+        return;
+    if (!mechanisms.contains(mechanism)) {
         socket->disconnectFromHost();
         return;
     }
@@ -1208,6 +1250,14 @@ void QAmqpClientPrivate::close(const QAmqpMethodFrame &frame)
 
 void QAmqpClientPrivate::startOk()
 {
+    Q_Q(QAmqpClient);
+    QPointer<QAmqpClient> guard(q);
+    const QSharedPointer<QAmqpAuthenticator> auth = authenticator;
+    if (!auth) {
+        qWarning("QAmqpClient: no authenticator configured");
+        close(QAMQP::AccessRefusedError, "no authenticator configured");
+        return;
+    }
     QAmqpMethodFrame frame(QAmqpFrame::Connection, QAmqpClientPrivate::miStartOk);
     QByteArray arguments;
     QDataStream stream(&arguments, QIODevice::WriteOnly);
@@ -1219,7 +1269,9 @@ void QAmqpClientPrivate::startOk()
     QAmqpTable clientProperties = mergeClientProperties(defaultProperties, customProperties);
     stream << clientProperties;
 
-    authenticator->write(stream);
+    auth->write(stream);
+    if (!guard)
+        return;
     QAmqpFrame::writeAmqpField(stream, QAmqpMetaType::ShortString, QLatin1String("en_US"));
     frame.setArguments(arguments, stream.status());
 
@@ -1454,6 +1506,12 @@ QAmqpQueue *QAmqpClient::createQueue(const QString &name, int channelNumber)
 void QAmqpClient::setAuth(QAmqpAuthenticator *authenticator)
 {
     Q_D(QAmqpClient);
+    if (!authenticator) {
+        qWarning("QAmqpClient::setAuth: null authenticator rejected");
+        return;
+    }
+    if (authenticator == d->authenticator.data())
+        return;
     d->authenticator = QSharedPointer<QAmqpAuthenticator>(authenticator);
 }
 

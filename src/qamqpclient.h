@@ -3,7 +3,7 @@
  * Copyright (C) 2012-2014 Alexey Shcherbakov
  * Copyright (C) 2014-2015 Matt Broadstone
  * Copyright (C) 2026 Fabian Suhr (YearsLaterFixed)
- * Modified: 2026-12-08 - reconnect and writer diagnostics.
+ * Modified: 2026-12-09 - authenticator ownership and null-input contract.
  * Upstream: https://github.com/mbroadst/qamqp
  * Fork/Contact: https://github.com/YearsLaterFixed/qamqp
  *
@@ -69,7 +69,16 @@ public:
     QString password() const;
     void setPassword(const QString &password);
 
+    /*!
+     * Transfers exclusive ownership of a heap-allocated authenticator to this
+     * client. Do not pass stack, borrowed or independently shared objects.
+     * The previous authenticator is released on replacement. Passing the
+     * installed pointer again is a no-op; null warns and leaves it unchanged.
+     */
     void setAuth(QAmqpAuthenticator *auth);
+    /*! Returns a borrowed pointer; do not delete it or retain it after replacement
+     * or client destruction.
+     */
     QAmqpAuthenticator *auth() const;
 
     bool autoReconnect() const;

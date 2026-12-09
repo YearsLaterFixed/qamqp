@@ -69,6 +69,8 @@ private Q_SLOTS:
     void queueDiscardCounters_data();
     void queueDiscardCounters();
     void queueDiscardCounterSaturation();
+    void queueCallbackDestruction_data();
+    void queueCallbackDestruction();
     void partialBodyDisconnectResetsDelivery_data();
     void partialBodyDisconnectResetsDelivery();
 
@@ -998,7 +1000,12 @@ public:
     QAmqpQueuePrivate *queueState(QAmqpQueue *queue)
     {
         const auto handlers = state()->methodHandlersByChannel.value(queue->channelNumber());
-        return handlers.isEmpty() ? nullptr : dynamic_cast<QAmqpQueuePrivate *>(handlers.first());
+        for (auto *handler : handlers) {
+            auto *state = dynamic_cast<QAmqpQueuePrivate *>(handler);
+            if (state && state->q_func() == queue)
+                return state;
+        }
+        return nullptr;
     }
 };
 
@@ -1238,6 +1245,134 @@ static QByteArray serializeTestFrame(const QAmqpFrame &frame)
     QDataStream stream(&bytes, QIODevice::WriteOnly);
     stream << frame;
     return bytes;
+}
+
+void tst_QAMQPParser::queueCallbackDestruction_data()
+{
+    QTest::addColumn<int>("notification");
+    QTest::addColumn<int>("target");
+    QTest::addColumn<bool>("deferred");
+    const QStringList notifications = {
+        "protocol-cap", "nonempty-discard", "empty-discard",
+        "empty-received", "body-received", "method-empty"
+    };
+    const QStringList targets = {"queue", "client", "sibling"};
+    for (int notification = 0; notification < notifications.size(); ++notification) {
+        for (int target = 0; target < targets.size(); ++target) {
+            const QByteArray name = (notifications[notification] + '-' + targets[target]).toLatin1();
+            QTest::newRow(name.constData()) << notification << target << false;
+        }
+    }
+    QTest::newRow("discard-deleteLater-queue") << 1 << 0 << true;
+    QTest::newRow("discard-deleteLater-client") << 1 << 1 << true;
+}
+
+void tst_QAMQPParser::queueCallbackDestruction()
+{
+    QFETCH(int, notification);
+    QFETCH(int, target);
+    QFETCH(bool, deferred);
+    int argc = 0;
+    char *argv[] = {nullptr};
+    QCoreApplication app(argc, argv);
+    QObject owner;
+    QPointer<PartialDeliveryClient> client = new PartialDeliveryClient;
+    client->setParent(&owner);
+    QPointer<QAmqpQueue> queue = client->createQueue("callback-queue");
+    const quint16 channel = queue->channelNumber();
+    QPointer<QAmqpQueue> sibling = client->createQueue("callback-sibling", channel);
+    QVERIFY(sibling);
+    QAmqpQueue *survivor = client->createQueue("callback-survivor");
+    QVERIFY(survivor);
+    for (QAmqpQueue *receiver : {queue.data(), sibling.data()}) {
+        QAmqpQueuePrivate *state = client->queueState(receiver);
+        QVERIFY(state);
+        deliverMessage(*state, 42);
+        if (notification == 1)
+            receiver->setMaxMessageSize(1);
+        if (notification == 2) {
+            receiver->setMaxBufferedMessages(1);
+            state->enqueueMessage(QAmqpMessage());
+        }
+        if (notification == 4) {
+            QAmqpContentFrame header(QAmqpFrame::Basic);
+            header.setChannel(channel);
+            header.setBodySize(4);
+            state->_q_content(header);
+        }
+    }
+    int callbacks = 0;
+    const auto destroy = [&] {
+        ++callbacks;
+        QObject *object = target == 1 ? static_cast<QObject *>(client.data())
+            : target == 2 ? static_cast<QObject *>(sibling.data()) : queue.data();
+        if (deferred)
+            object->deleteLater();
+        else
+            delete object;
+    };
+    if (notification <= 2)
+        QObject::connect(queue, &QAmqpQueue::messageDiscarded, &owner, destroy, Qt::DirectConnection);
+    else if (notification <= 4)
+        QObject::connect(queue, &QAmqpQueue::messageReceived, &owner, destroy, Qt::DirectConnection);
+    else
+        QObject::connect(queue, &QAmqpQueue::empty, &owner, destroy, Qt::DirectConnection);
+    QSignalSpy heartbeats(client, &QAmqpClient::heartbeat);
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+    QSslSocket *socket = client->state()->socket;
+    QObject::disconnect(socket, SIGNAL(readyRead()), client.data(), SLOT(_q_readyRead()));
+    socket->connectToHost(QHostAddress::LocalHost, server.serverPort());
+    QVERIFY(socket->waitForConnected(1000));
+    QVERIFY(server.hasPendingConnections() || server.waitForNewConnection(1000));
+    QTcpSocket *peer = server.nextPendingConnection();
+    QVERIFY(peer);
+    QByteArray wire;
+    if (notification <= 3) {
+        QAmqpContentFrame header(QAmqpFrame::Basic);
+        header.setChannel(channel);
+        header.setBodySize(notification == 0 ? qlonglong(AMQP_MESSAGE_MAX) + 1
+                                           : notification == 1 ? 4 : 0);
+        wire = serializeTestFrame(header);
+    } else if (notification == 4) {
+        QAmqpContentBodyFrame body;
+        body.setChannel(channel);
+        body.setBody("data");
+        wire = serializeTestFrame(body);
+    } else {
+        QAmqpMethodFrame empty(QAmqpFrame::Basic, QAmqpChannelPrivate::bmGetEmpty);
+        empty.setChannel(channel);
+        empty.setArguments(encodedString(QString(), QAmqpMetaType::ShortString));
+        wire = serializeTestFrame(empty);
+    }
+    wire += serializeTestFrame(QAmqpHeartbeatFrame());
+    QCOMPARE(peer->write(wire), qint64(wire.size()));
+    QVERIFY(peer->waitForBytesWritten(1000));
+    QVERIFY(socket->waitForReadyRead(1000));
+    QTRY_COMPARE(socket->bytesAvailable(), qint64(wire.size()));
+    client->state()->_q_readyRead();
+    QCOMPARE(callbacks, 1);
+    QCOMPARE(heartbeats.count(), target == 1 && !deferred ? 0 : 1);
+    if (deferred) {
+        QVERIFY(client);
+        QVERIFY(queue);
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    }
+    if (target == 1) {
+        QVERIFY(client.isNull());
+        QVERIFY(queue.isNull());
+        QVERIFY(sibling.isNull());
+    } else {
+        QCOMPARE(queue.isNull(), target == 0);
+        QCOMPARE(sibling.isNull(), target == 2);
+        QCOMPARE(client->state()->queues.contains("callback-queue"), target != 0);
+        QCOMPARE(client->state()->queues.contains("callback-sibling"), target != 2);
+        QCOMPARE(client->state()->methodHandlersByChannel.value(channel).size(), 1);
+        QCOMPARE(client->state()->contentHandlerByChannel.value(channel).size(), 1);
+        QCOMPARE(client->state()->bodyHandlersByChannel.value(channel).size(), 1);
+        QCOMPARE(client->state()->queues.get("callback-survivor"),
+                 static_cast<QAmqpChannel *>(survivor));
+    }
 }
 
 void tst_QAMQPParser::partialBodyDisconnectResetsDelivery_data()

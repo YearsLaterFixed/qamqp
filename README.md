@@ -138,6 +138,13 @@ There is no default `guest`/`guest` credential. Call `setUsername()` and
 `setPassword()` (or supply a `QAmqpAuthenticator` via `setAuth()`) before
 connecting, or pass them in the connection URI.
 
+`setAuth()` transfers exclusive ownership of a heap-allocated authenticator to
+the client; do not pass stack, borrowed or independently shared objects. Replacing
+it releases the previous authenticator (after any active authentication callback
+returns). Passing `auth()` back is a no-op. Passing `nullptr` emits a warning and
+preserves the current/default authenticator. `auth()` returns a borrowed pointer;
+do not delete it or retain it after replacement or client destruction.
+
 #### protocol limits
 `QAmqpClient::channelMax()` and `heartbeatDelay()` expose signed 32-bit values
 so setters can reject negative or above-range input before narrowing to the
@@ -268,6 +275,12 @@ protocol-level body-size cap. Counts start at zero and survive reconnect,
 cancel/reconsume, redeclaration, removal, purge and `clear()` on the same
 object. Only a new queue object starts a new lifetime; removing/recreating a
 broker queue does not necessarily create a new client-side object.
+
+Discard state and counters are committed before notification. A direct
+`messageDiscarded` callback may destroy its queue or parent client; dispatch stops
+using destroyed objects and skips sibling handlers destroyed by the callback.
+Prefer `deleteLater()` when tearing down objects during event processing, and
+do not access an object after deleting it in application callbacks.
 
 Each unsigned 64-bit count independently saturates at `2^64 - 1`; it never
 wraps. After saturation the total need not equal the sum of the reason counts.
