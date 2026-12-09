@@ -3,7 +3,7 @@
  * Copyright (C) 2012-2014 Alexey Shcherbakov
  * Copyright (C) 2014-2015 Matt Broadstone
  * Copyright (C) 2026 Fabian Suhr (YearsLaterFixed)
- * Modified: 2026-11-04 - fork maintenance and release hardening.
+ * Modified: 2026-12-08 - reconnect and writer diagnostics.
  * Upstream: https://github.com/mbroadst/qamqp
  * Fork/Contact: https://github.com/YearsLaterFixed/qamqp
  *
@@ -75,6 +75,12 @@ public:
     bool autoReconnect() const;
     void setAutoReconnect(bool value, int timeout = 0);
 
+    // Automatic attempts only; the episode index resets at AMQP open-ok.
+    bool isReconnectScheduled() const;
+    int scheduledReconnectDelay() const;
+    quint64 reconnectAttempt() const;
+    quint64 reconnectAttemptCount() const;
+
     bool isConnected() const;
 
     qint32 channelMax() const;
@@ -89,6 +95,10 @@ public:
     qlonglong maxWriteQueueBytes() const;
     void setMaxWriteQueueBytes(qlonglong bytes);
     qlonglong bufferedWriteBytes() const;
+    // Lifetime pressure/discard events and writer-owned discarded bytes.
+    quint64 writeQueueOverflowCount() const;
+    quint64 writeQueueDiscardCount() const;
+    quint64 discardedWriteBytes() const;
 
     int writeTimeout() const;
     void setWriteTimeout(int msecs);
@@ -130,6 +140,8 @@ Q_SIGNALS:
     void writeQueueOverflow(qlonglong attemptedBytes);
     void writeQueueDiscarded(qlonglong discardedBytes);
     void sslErrors(const QList<QSslError> &errors);
+    void reconnectScheduled(quint64 attempt, int delayMs);
+    void reconnectAttemptStarted(quint64 attempt, int delayMs);
     
 public Q_SLOTS:
     // ignores only the supplied certificate errors; use with care

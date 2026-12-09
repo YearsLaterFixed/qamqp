@@ -152,6 +152,72 @@ Expiry checks run at most one second apart on the owning event loop. Closing,
 disconnecting, and starting a new connection stop the old timers and invalidate
 the old activity timestamp; a new negotiation starts a fresh deadline.
 
+#### reconnect diagnostics and stream readiness
+
+Automatic recovery exposes two distinct notifications:
+
+- `reconnectScheduled(attempt, delayMs)` reports a pending retry, not a socket
+  connection or a recovered stream.
+- `reconnectAttemptStarted(attempt, delayMs)` reports entry into the automatic
+  attempt, immediately before socket initiation. Its lifetime counter and
+  episode index are already updated. The delay is the original scheduled
+  interval, not time actually elapsed.
+
+`isReconnectScheduled()` distinguishes a pending zero-delay retry from no
+pending retry. `scheduledReconnectDelay()` returns its effective interval in
+milliseconds, or zero when none is pending. `reconnectAttempt()` is the last
+started automatic attempt's one-based index in this recovery episode; it is
+zero initially and resets only after AMQP open succeeds, **not** on TCP connect.
+`reconnectAttemptCount()` is the lifetime number of automatic attempts entered.
+Explicit `connectToHost()` calls are not automatic attempts and do not increment
+either count.
+The episode index and lifetime attempt count independently saturate at
+`2^64 - 1` rather than wrapping.
+
+Notifications run from event-loop callbacks, outside protocol-decoding and
+writer call stacks. A scheduled report cancelled before delivery is suppressed;
+if a zero-delay timer fires first, its scheduled report still precedes its
+attempt-started report. Same-thread slots can run directly when a notification
+is emitted. They may disable reconnect, explicitly disconnect/abort, initiate
+an explicit connection, or destroy the client. A start vetoed by such a callback
+remains counted, but does not initiate the automatic socket connection.
+Use context-bound connections and keep callbacks on the client's event loop.
+
+There is at most one pending automatic retry. Disabling reconnect cancels it;
+reenabling alone does not revive it. Explicit disconnect/abort also suppresses
+further retries from that connection until another explicit `connectToHost()`.
+A new explicit connection supersedes a pending retry. The existing fixed and
+increasing delay policies are unchanged, including TCP-connect backoff reset,
+zero-delay forced-close retries and heartbeat/writer one-second fallbacks or
+minimums. No jitter is added; use the reported effective interval rather than
+assuming every failure path uses the configured fixed delay verbatim.
+
+Transport readiness is not application readiness. Track each stream separately
+through client `connected()` (AMQP open), exchange/queue `declared()`, queue
+`bound()` and `consuming()`, using the application's declaration/binding order.
+The application remains responsible for its declaration/binding/consumption
+recovery sequence; there is no aggregate stream-ready notification. Even
+`consuming()` does not prove that stale application state has been reconciled;
+apply the loss-recovery contract below.
+
+#### lifetime writer diagnostics
+
+`writeQueueOverflowCount()` counts existing `writeQueueOverflow(attemptedBytes)`
+pressure events, not unique rejected messages or every `RejectedLimit` result.
+Retrying admission can produce another event. `writeQueueDiscardCount()` counts
+positive `writeQueueDiscarded(discardedBytes)` events, and
+`discardedWriteBytes()` sums their reported byte amounts. Values update before
+the corresponding existing signal and independently saturate at `2^64 - 1`.
+Like `reconnectAttemptCount()`, they start at zero per client object, survive
+reconnect and have no reset API.
+
+Discarded writer bytes include application frames already handed to Qt but not
+reported written, plus remaining writer-owned application data. They exclude
+the control reserve, exchange-owned deferred publishes, explicit pending-publish
+cancellation, broker-side loss and total network traffic. They are not payload,
+RSS or broker-delivery measurements. `bufferedWriteBytes()` retains its existing
+reservation/backlog meaning and exclusions; it is not a lifetime counter.
+
 #### thread affinity
 A `QAmqpClient`, and every channel, exchange and queue it creates, must be used
 from the thread that owns the client's event loop. Most of the API is invoked

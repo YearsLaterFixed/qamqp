@@ -1,6 +1,6 @@
 #include <QtTest/QtTest>
 /* Fork modifications Copyright (C) 2026 Fabian Suhr (YearsLaterFixed).
- * Modified: 2026-11-04. See LICENSING.md at repository root for inherited rights.
+ * Modified: 2026-12-08. See LICENSING.md at repository root for inherited rights.
  * Fork/Contact: https://github.com/YearsLaterFixed/qamqp */
 #include <QProcess>
 #include <QSslSocket>
@@ -8,6 +8,7 @@
 #include <QTcpSocket>
 #include <QTimer>
 #include <QUuid>
+#include <limits>
 
 #include "qamqptestcase.h"
 #include "qamqpauthenticator.h"
@@ -47,6 +48,12 @@ private Q_SLOTS:
 
     void autoReconnect();
     void autoReconnectTimeout();
+    void reconnectEpisodeRequiresAmqpOpen();
+    void reconnectNotificationCancellation_data();
+    void reconnectNotificationCancellation();
+    void reconnectSourcesSharePendingRetry();
+    void reconnectIncreasingDelay();
+    void reconnectCounterSaturation();
     void sslConnect();
     void sslRejectsUntrustedCertificate();
     void sslRejectsWrongPeerName();
@@ -345,8 +352,23 @@ void tst_QAMQPClient::autoReconnect()
     QSignalSpy disconnected(&client, &QAmqpClient::disconnected);
     QSignalSpy consuming(queue, &QAmqpQueue::consuming);
     QSignalSpy received(queue, &QAmqpQueue::messageReceived);
+    QSignalSpy scheduled(&client, &QAmqpClient::reconnectScheduled);
+    QSignalSpy started(&client, &QAmqpClient::reconnectAttemptStarted);
+    QStringList milestones;
+    QObject::connect(&client, &QAmqpClient::connected, &client,
+                     [&] { milestones << "connected"; });
+    QObject::connect(exchange, &QAmqpExchange::declared, &client,
+                     [&] { milestones << "exchange"; });
+    QObject::connect(queue, &QAmqpQueue::declared, &client,
+                     [&] { milestones << "queue"; });
+    QObject::connect(queue, &QAmqpQueue::bound, &client,
+                     [&] { milestones << "bound"; });
+    QObject::connect(queue, &QAmqpQueue::consuming, &client,
+                     [&] { milestones << "consuming"; });
     client.connectToHost();
     QTRY_COMPARE(consuming.count(), 1);
+    QCOMPARE(started.count(), 0);
+    QCOMPARE(scheduled.count(), 0);
     QCOMPARE(exchange->publish("before reconnect", "route"), QAmqpExchange::AcceptedForWrite);
     QTRY_COMPARE(received.count(), 1);
     QCOMPARE(queue->dequeue().payload(), QByteArray("before reconnect"));
@@ -358,6 +380,18 @@ void tst_QAMQPClient::autoReconnect()
     restart.stopped = false;
     QTRY_COMPARE_WITH_TIMEOUT(consuming.count(), 2, 15000);
     QCOMPARE(connected.count(), 2);
+    QVERIFY(started.count() > 0);
+    QCOMPARE(client.reconnectAttemptCount(), quint64(started.count()));
+    QCOMPARE(client.reconnectAttempt(), quint64(0));
+    QCOMPARE(client.scheduledReconnectDelay(), 0);
+    QVERIFY(!client.isReconnectScheduled());
+    for (int index = 0; index < started.count(); ++index) {
+        QCOMPARE(started.at(index).at(0).toULongLong(), quint64(index + 1));
+        QCOMPARE(started.at(index).at(1).toInt(), 100);
+    }
+    const QStringList ready = QStringList() << "connected" << "exchange" << "queue"
+                                          << "bound" << "consuming";
+    QCOMPARE(milestones, ready + ready);
     QCOMPARE(client.createExchange(name), exchange);
     QCOMPARE(client.createQueue(name), queue);
     QCOMPARE(exchange->channelNumber(), exchangeChannel);
@@ -379,6 +413,21 @@ void tst_QAMQPClient::autoReconnect()
     QTRY_COMPARE(disconnected.count(), 2);
 }
 
+static QByteArray connectionOpenReply()
+{
+    QAmqpMethodFrame tune(QAmqpFrame::Connection, QAmqpClientPrivate::miTune);
+    QByteArray arguments;
+    QDataStream stream(&arguments, QIODevice::WriteOnly);
+    stream << quint16(16) << quint32(4096) << quint16(0);
+    tune.setArguments(arguments);
+    QAmqpMethodFrame open(QAmqpFrame::Connection, QAmqpClientPrivate::miOpenOk);
+    open.setArguments(QByteArray(1, char(0)));
+    QByteArray wire;
+    QDataStream output(&wire, QIODevice::WriteOnly);
+    output << tune << open;
+    return wire;
+}
+
 void tst_QAMQPClient::autoReconnectTimeout()
 {
     QTcpServer server;
@@ -393,6 +442,28 @@ void tst_QAMQPClient::autoReconnectTimeout()
     client.setAutoReconnect(true, 100);
     QSignalSpy connected(&client, &QAmqpClient::connected);
     QSignalSpy errors(&client, &QAmqpClient::socketErrorOccurred);
+    QSignalSpy scheduled(&client, &QAmqpClient::reconnectScheduled);
+    QSignalSpy started(&client, &QAmqpClient::reconnectAttemptStarted);
+    QElapsedTimer elapsed;
+    elapsed.start();
+    qint64 previousAttempt = 0;
+    QObject::connect(&client, &QAmqpClient::reconnectScheduled, &client,
+                     [&](quint64 attempt, int delay) {
+        QCOMPARE(attempt, quint64(started.count() + 1));
+        QCOMPARE(delay, 100);
+        QVERIFY(client.isReconnectScheduled());
+        QCOMPARE(client.scheduledReconnectDelay(), delay);
+    });
+    QObject::connect(&client, &QAmqpClient::reconnectAttemptStarted, &client,
+                     [&](quint64 attempt, int delay) {
+        QCOMPARE(client.reconnectAttempt(), attempt);
+        QCOMPARE(client.reconnectAttemptCount(), quint64(started.count()));
+        QCOMPARE(delay, 100);
+        QVERIFY(!client.isReconnectScheduled());
+        QCOMPARE(client.scheduledReconnectDelay(), 0);
+        QVERIFY(elapsed.elapsed() - previousAttempt >= 80);
+        previousAttempt = elapsed.elapsed();
+    });
     client.connectToHost();
     QTRY_VERIFY(errors.count() >= 3);
     QCOMPARE(client.state()->reconnectTimer->interval(), 100);
@@ -401,21 +472,14 @@ void tst_QAMQPClient::autoReconnectTimeout()
     QObject::connect(&server, &QTcpServer::newConnection, &client, [&] {
         QTcpSocket *peer = server.nextPendingConnection();
         ++connections;
-        QAmqpMethodFrame tune(QAmqpFrame::Connection, QAmqpClientPrivate::miTune);
-        QByteArray arguments;
-        QDataStream stream(&arguments, QIODevice::WriteOnly);
-        stream << quint16(16) << quint32(4096) << quint16(0);
-        tune.setArguments(arguments);
-        QAmqpMethodFrame open(QAmqpFrame::Connection, QAmqpClientPrivate::miOpenOk);
-        open.setArguments(QByteArray(1, char(0)));
-        QByteArray wire;
-        QDataStream output(&wire, QIODevice::WriteOnly);
-        output << tune << open;
-        peer->write(wire);
+        peer->write(connectionOpenReply());
         peer->flush();
     });
     QTRY_COMPARE(connected.count(), 1);
     QVERIFY(client.isConnected());
+    QCOMPARE(client.reconnectAttempt(), quint64(0));
+    QCOMPARE(client.reconnectAttemptCount(), quint64(started.count()));
+    QCOMPARE(scheduled.count(), started.count());
     QVERIFY(!client.state()->reconnectTimer->isActive());
     bool observedStableConnection = false;
     QTimer::singleShot(400, &client, [&observedStableConnection] { observedStableConnection = true; });
@@ -424,6 +488,233 @@ void tst_QAMQPClient::autoReconnectTimeout()
     QCOMPARE(connected.count(), 1);
     client.setAutoReconnect(false);
     client.abort();
+}
+
+void tst_QAMQPClient::reconnectEpisodeRequiresAmqpOpen()
+{
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+    ReconnectTestClient client;
+    client.setHost("127.0.0.1");
+    client.setPort(server.serverPort());
+    client.setAutoReconnect(true, 30);
+    QSignalSpy connected(&client, &QAmqpClient::connected);
+    QSignalSpy started(&client, &QAmqpClient::reconnectAttemptStarted);
+    int connections = 0, ticks = 0;
+    QPointer<QTcpSocket> peer;
+    QTimer pulse;
+    QObject::connect(&pulse, &QTimer::timeout, &client, [&] { ++ticks; });
+    pulse.start(5);
+    QObject::connect(&server, &QTcpServer::newConnection, &client, [&] {
+        QTcpSocket *socket = server.nextPendingConnection();
+        if (++connections <= 2) {
+            QObject::connect(socket, &QIODevice::readyRead, socket, [socket] {
+                socket->readAll();
+                socket->abort();
+            });
+        } else {
+            peer = socket;
+        }
+    });
+    client.connectToHost();
+    QTRY_COMPARE(connections, 3);
+    QCOMPARE(started.count(), 2);
+    QCOMPARE(client.reconnectAttempt(), quint64(2));
+    QCOMPARE(client.reconnectAttemptCount(), quint64(2));
+    QCOMPARE(connected.count(), 0);
+    QVERIFY(ticks > 0);
+    peer->write(connectionOpenReply());
+    QTRY_COMPARE(connected.count(), 1);
+    QCOMPARE(client.reconnectAttempt(), quint64(0));
+    peer->abort();
+    QTRY_COMPARE(connections, 4);
+    QCOMPARE(started.count(), 3);
+    QCOMPARE(started.last().at(0).toULongLong(), quint64(1));
+    QCOMPARE(client.reconnectAttempt(), quint64(1));
+    QCOMPARE(client.reconnectAttemptCount(), quint64(3));
+    peer->write(connectionOpenReply());
+    QTRY_COMPARE(connected.count(), 2);
+    QCOMPARE(client.reconnectAttempt(), quint64(0));
+    client.setAutoReconnect(false);
+    client.abort();
+}
+
+void tst_QAMQPClient::reconnectNotificationCancellation_data()
+{
+    QTest::addColumn<bool>("atStart");
+    QTest::addColumn<int>("action");
+    QTest::addColumn<bool>("forcedClose");
+    QTest::addColumn<int>("delay");
+    const char *actions[] = {"toggle", "disconnect", "abort", "destroy", "explicit-connect"};
+    for (int source = 0; source < 2; ++source) {
+        for (int stage = 0; stage < 2; ++stage) {
+            for (int action = 0; action < 5; ++action) {
+                const QByteArray name = QByteArray(source ? "broker-close-" : "refused-") +
+                    (stage ? "started-" : "scheduled-") + actions[action];
+                QTest::newRow(name.constData()) << bool(stage) << action << bool(source) << 30;
+            }
+        }
+    }
+    QTest::newRow("broker-close-zero-scheduled-destroy") << false << 3 << true << 0;
+    QTest::newRow("broker-close-zero-started-destroy") << true << 3 << true << 0;
+}
+
+void tst_QAMQPClient::reconnectNotificationCancellation()
+{
+    QFETCH(bool, atStart);
+    QFETCH(int, action);
+    QFETCH(bool, forcedClose);
+    QFETCH(int, delay);
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+    const quint16 port = server.serverPort();
+    if (!forcedClose)
+        server.close();
+    QObject owner;
+    QPointer<ReconnectTestClient> client = new ReconnectTestClient;
+    client->setParent(&owner);
+    client->setHost("127.0.0.1");
+    client->setPort(port);
+    client->setAutoReconnect(true, delay);
+    int scheduled = 0, started = 0, tcpStarts = 0;
+    bool acted = false;
+    QObject::connect(client, &QAmqpClient::socketStateChanged, &owner,
+                     [&](QAbstractSocket::SocketState state) {
+        if (state == QAbstractSocket::ConnectingState)
+            ++tcpStarts;
+    });
+    QObject::connect(&server, &QTcpServer::newConnection, &owner, [&] {
+        QTcpSocket *peer = server.nextPendingConnection();
+        if (!forcedClose || acted)
+            return;
+        QAmqpMethodFrame close(QAmqpFrame::Connection, QAmqpClientPrivate::miClose);
+        QByteArray arguments;
+        QDataStream stream(&arguments, QIODevice::WriteOnly);
+        stream << quint16(320);
+        QAmqpFrame::writeAmqpField(stream, QAmqpMetaType::ShortString, QString("test shutdown"));
+        stream << quint16(0) << quint16(0);
+        close.setArguments(arguments);
+        QByteArray wire;
+        QDataStream output(&wire, QIODevice::WriteOnly);
+        output << close;
+        peer->write(wire);
+    });
+    const auto cancel = [&] {
+        acted = true;
+        if (action == 0) {
+            client->setAutoReconnect(false);
+            client->setAutoReconnect(true, 30);
+        } else if (action == 1) {
+            client->disconnectFromHost();
+        } else if (action == 2) {
+            client->abort();
+        } else if (action == 3) {
+            delete client.data();
+        } else {
+            if (!server.isListening())
+                QVERIFY(server.listen(QHostAddress::LocalHost, port));
+            client->connectToHost();
+        }
+        if (client && (action == 1 || action == 2))
+            client->state()->_q_socketError(QAbstractSocket::ConnectionRefusedError);
+    };
+    QObject::connect(client, &QAmqpClient::reconnectScheduled, &owner,
+                     [&](quint64 attempt, int effectiveDelay) {
+        ++scheduled;
+        QCOMPARE(attempt, quint64(1));
+        QCOMPARE(effectiveDelay, delay);
+        QVERIFY(client->isReconnectScheduled());
+        if (!atStart)
+            cancel();
+    });
+    QObject::connect(client, &QAmqpClient::reconnectAttemptStarted, &owner,
+                     [&](quint64 attempt, int effectiveDelay) {
+        ++started;
+        QCOMPARE(attempt, quint64(1));
+        QCOMPARE(effectiveDelay, delay);
+        QCOMPARE(client->reconnectAttemptCount(), quint64(1));
+        if (atStart)
+            cancel();
+    });
+    client->connectToHost();
+    QTRY_VERIFY(acted);
+    bool waited = false;
+    QTimer::singleShot(120, &owner, [&] { waited = true; });
+    QTRY_VERIFY(waited);
+    QCOMPARE(scheduled, 1);
+    QCOMPARE(started, atStart ? 1 : 0);
+    QCOMPARE(tcpStarts, action == 4 ? 2 : 1);
+    if (client) {
+        QVERIFY(!client->isReconnectScheduled());
+        QCOMPARE(client->scheduledReconnectDelay(), 0);
+        QCOMPARE(client->reconnectAttemptCount(), quint64(atStart ? 1 : 0));
+    }
+}
+
+void tst_QAMQPClient::reconnectSourcesSharePendingRetry()
+{
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+    ReconnectTestClient client;
+    client.setHost("127.0.0.1");
+    client.setPort(server.serverPort());
+    client.setAutoReconnect(true, 30);
+    QSignalSpy scheduled(&client, &QAmqpClient::reconnectScheduled);
+    QSignalSpy started(&client, &QAmqpClient::reconnectAttemptStarted);
+    QSignalSpy connected(&client, &QAmqpClient::connected);
+    QObject::connect(&server, &QTcpServer::newConnection, &client, [&] {
+        server.nextPendingConnection()->write(connectionOpenReply());
+    });
+    client.state()->_q_socketError(QAbstractSocket::NetworkError);
+    client.state()->_q_socketError(QAbstractSocket::NetworkError);
+    client.state()->failControlWrite("simultaneous writer failure");
+    QCOMPARE(scheduled.count(), 0);
+    QCOMPARE(client.scheduledReconnectDelay(), 30);
+    QTRY_COMPARE(connected.count(), 1);
+    QCOMPARE(scheduled.count(), 1);
+    QCOMPARE(started.count(), 1);
+    QCOMPARE(started.first().at(1).toInt(), 30);
+    QCOMPARE(client.reconnectAttemptCount(), quint64(1));
+    client.setAutoReconnect(false);
+    client.abort();
+}
+
+void tst_QAMQPClient::reconnectIncreasingDelay()
+{
+    ReconnectTestClient client;
+    client.setAutoReconnect(true);
+    const int delays[] = {1000, 5000, 25000, 125000, 125000};
+    for (int delay : delays) {
+        client.state()->_q_socketError(QAbstractSocket::ConnectionRefusedError);
+        QCOMPARE(client.scheduledReconnectDelay(), delay);
+        QCOMPARE(client.state()->reconnectTimer->interval(), delay);
+        client.state()->cancelReconnect();
+    }
+    client.state()->_q_socketConnected();
+    client.state()->_q_socketError(QAbstractSocket::ConnectionRefusedError);
+    QCOMPARE(client.scheduledReconnectDelay(), 1000);
+    client.setAutoReconnect(false);
+}
+
+void tst_QAMQPClient::reconnectCounterSaturation()
+{
+    ReconnectTestClient client;
+    const quint64 maximum = (std::numeric_limits<quint64>::max)();
+    client.state()->reconnectAttempt = maximum - 1;
+    client.state()->reconnectAttempts = maximum - 1;
+    QSignalSpy scheduled(&client, &QAmqpClient::reconnectScheduled);
+    QSignalSpy started(&client, &QAmqpClient::reconnectAttemptStarted);
+    QObject::connect(&client, &QAmqpClient::reconnectAttemptStarted, &client,
+                     [&] { client.setAutoReconnect(false); });
+    for (int cycle = 0; cycle < 2; ++cycle) {
+        client.setAutoReconnect(true, 1);
+        client.state()->_q_socketError(QAbstractSocket::ConnectionRefusedError);
+        QTRY_COMPARE(started.count(), cycle + 1);
+        QCOMPARE(scheduled.last().at(0).toULongLong(), maximum);
+        QCOMPARE(started.last().at(0).toULongLong(), maximum);
+        QCOMPARE(client.reconnectAttempt(), maximum);
+        QCOMPARE(client.reconnectAttemptCount(), maximum);
+    }
 }
 
 void tst_QAMQPClient::tune()

@@ -1,11 +1,12 @@
 #include <QtTest/QtTest>
 /* Fork modifications Copyright (C) 2026 Fabian Suhr (YearsLaterFixed).
- * Modified: 2026-11-04. See LICENSING.md at repository root for inherited rights.
+ * Modified: 2026-12-08. See LICENSING.md at repository root for inherited rights.
  * Fork/Contact: https://github.com/YearsLaterFixed/qamqp */
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QSslSocket>
 #include <QTimer>
+#include <limits>
 
 #include "qamqpchannel.h"
 #include "qamqpchannel_p.h"
@@ -76,6 +77,9 @@ private Q_SLOTS:
     void controlWriteTimeoutIsObservable();
     void saturatedBudgetAllowsStartupAndReconnect();
     void writeQueueDiscardOnDisconnect();
+    void writerDiagnosticCounters_data();
+    void writerDiagnosticCounters();
+    void writerDiagnosticSaturation();
     void flowStateResetOnReconnect();
 };
 
@@ -431,6 +435,8 @@ void tst_QAMQPFlow::cancellingDeferredPublishesPreservesWriterBacklog()
     QTRY_COMPARE(client.bufferedWriteBytes(), retainedBytes);
     delete retained;
     QCOMPARE(client.bufferedWriteBytes(), qlonglong(0));
+    QCOMPARE(client.writeQueueDiscardCount(), quint64(0));
+    QCOMPARE(client.discardedWriteBytes(), quint64(0));
 }
 
 void tst_QAMQPFlow::queuedPublishUsesNegotiatedFrameSize()
@@ -673,7 +679,9 @@ void tst_QAMQPFlow::immediateWriterFailureDoesNotRetainReservation()
     QVERIFY(peer);
     static_cast<PartialWriteSocket *>(writer.socket)->maximumWriteSize = -1;
     writer.connected = true;
+    client.setAutoReconnect(true, 50);
     QSignalSpy errors(&client, SIGNAL(error(QAMQP::Error)));
+    QSignalSpy scheduled(&client, &QAmqpClient::reconnectScheduled);
     QSignalSpy discarded(&client, &QAmqpClient::writeQueueDiscarded);
     QAmqpExchangePrivate *exchangeState = dynamic_cast<QAmqpExchangePrivate *>(
         writer.methodHandlersByChannel.value(exchange->channelNumber()).first());
@@ -683,11 +691,17 @@ void tst_QAMQPFlow::immediateWriterFailureDoesNotRetainReservation()
     QCOMPARE(errors.count(), 1);
     QCOMPARE(discarded.count(), 1);
     QVERIFY(discarded.first().at(0).toLongLong() > 0);
+    QCOMPARE(client.writeQueueDiscardCount(), quint64(1));
+    QCOMPARE(client.discardedWriteBytes(), discarded.first().at(0).toULongLong());
     QCOMPARE(writer.socket->state(), QAbstractSocket::UnconnectedState);
     QVERIFY(exchangeState->pendingPublishes.isEmpty());
     QCOMPARE(exchangeState->pendingPublishBytes, qint64(0));
     QCOMPARE(client.bufferedWriteBytes(), qlonglong(0));
     QCOMPARE(exchange->cancelPendingPublishes(), 0);
+    QCOMPARE(client.scheduledReconnectDelay(), 1000);
+    QTRY_COMPARE(scheduled.count(), 1);
+    QCOMPARE(scheduled.first().at(1).toInt(), 1000);
+    client.setAutoReconnect(false);
 }
 
 void tst_QAMQPFlow::silentPeerExpiresNegotiatedHeartbeat()
@@ -865,6 +879,8 @@ void tst_QAMQPFlow::heartbeatTimeoutReconnectsOnce()
     QSignalSpy connected(&client, &QAmqpClient::connected);
     QSignalSpy disconnected(&client, &QAmqpClient::disconnected);
     QSignalSpy errors(&client, SIGNAL(error(QAMQP::Error)));
+    QSignalSpy scheduled(&client, &QAmqpClient::reconnectScheduled);
+    QSignalSpy started(&client, &QAmqpClient::reconnectAttemptStarted);
     int connections = 0;
     QPointer<QTcpSocket> responsivePeer;
     QTimer traffic;
@@ -892,6 +908,14 @@ void tst_QAMQPFlow::heartbeatTimeoutReconnectsOnce()
     QCOMPARE(connections, 2);
     QCOMPARE(disconnected.count(), 1);
     QCOMPARE(errors.count(), 1);
+    QCOMPARE(scheduled.count(), 1);
+    QCOMPARE(started.count(), 1);
+    QCOMPARE(scheduled.first().at(0).toULongLong(), quint64(1));
+    QCOMPARE(scheduled.first().at(1).toInt(), 50);
+    QCOMPARE(started.first(), scheduled.first());
+    QCOMPARE(client.reconnectAttemptCount(), quint64(1));
+    QCOMPARE(client.reconnectAttempt(), quint64(0));
+    QCOMPARE(client.scheduledReconnectDelay(), 0);
     QVERIFY(client.isConnected());
     QVERIFY(!writer.reconnectTimer->isActive());
     QVERIFY(writer.receiveHeartbeatTimer->isActive());
@@ -1191,6 +1215,7 @@ void tst_QAMQPFlow::controlReserveExhaustionIsObservable()
     QVERIFY(connectControlWriter(client, server));
     client.setAutoReconnect(true);
     QSignalSpy errors(&client, SIGNAL(error(QAMQP::Error)));
+    QSignalSpy scheduled(&client, &QAmqpClient::reconnectScheduled);
     QAmqpMethodFrame control(QAmqpFrame::Connection, QAmqpClientPrivate::miStartOk);
     control.setArguments(QByteArray(QAmqpClientPrivate::ControlWriteQueueBytes - 12, 'c'));
     QVERIFY(writer.sendFrame(control));
@@ -1202,7 +1227,10 @@ void tst_QAMQPFlow::controlReserveExhaustionIsObservable()
     QCOMPARE(writer.socket->state(), QAbstractSocket::UnconnectedState);
     QCOMPARE(writer.bufferedControlBytes, qint64(0));
     QVERIFY(writer.reconnectTimer->isActive());
-    writer.reconnectTimer->stop();
+    QCOMPARE(client.scheduledReconnectDelay(), 1000);
+    QTRY_COMPARE(scheduled.count(), 1);
+    QCOMPARE(scheduled.first().at(1).toInt(), 1000);
+    client.setAutoReconnect(false);
 }
 
 void tst_QAMQPFlow::controlWriteTimeoutIsObservable()
@@ -1217,6 +1245,7 @@ void tst_QAMQPFlow::controlWriteTimeoutIsObservable()
     static_cast<PartialWriteSocket *>(writer.socket)->maximumWriteSize = 0;
     client.setAutoReconnect(true);
     QSignalSpy errors(&client, SIGNAL(error(QAMQP::Error)));
+    QSignalSpy scheduled(&client, &QAmqpClient::reconnectScheduled);
     QAmqpHeartbeatFrame heartbeat;
     QVERIFY(writer.sendFrame(heartbeat));
     writer.controlWriteTimer->start(1);
@@ -1225,7 +1254,10 @@ void tst_QAMQPFlow::controlWriteTimeoutIsObservable()
     QCOMPARE(writer.socket->state(), QAbstractSocket::UnconnectedState);
     QCOMPARE(writer.bufferedControlBytes, qint64(0));
     QVERIFY(writer.reconnectTimer->isActive());
-    writer.reconnectTimer->stop();
+    QCOMPARE(client.scheduledReconnectDelay(), 1000);
+    QTRY_COMPARE(scheduled.count(), 1);
+    QCOMPARE(scheduled.first().at(1).toInt(), 1000);
+    client.setAutoReconnect(false);
 }
 
 void tst_QAMQPFlow::saturatedBudgetAllowsStartupAndReconnect()
@@ -1321,6 +1353,93 @@ void tst_QAMQPFlow::flowStateResetOnReconnect()
     // stay queued forever waiting for a channel.flow that never arrives
     channel.resetState();
     QVERIFY(channel.isFlowActive());
+}
+
+void tst_QAMQPFlow::writerDiagnosticCounters_data()
+{
+    QTest::addColumn<int>("maximumWriteSize");
+    QTest::newRow("stopped") << 0;
+    QTest::newRow("partial") << 4093;
+}
+
+void tst_QAMQPFlow::writerDiagnosticCounters()
+{
+    QFETCH(int, maximumWriteSize);
+    int argc = 0;
+    char *argv[] = {nullptr};
+    QCoreApplication app(argc, argv);
+    QTcpServer server;
+    ControlTestClient client;
+    QAmqpClientPrivate &writer = *client.state();
+    QAmqpExchange *deferred = client.createExchange("retained-diagnostics");
+    QCOMPARE(deferred->publish("deferred", "route"), QAmqpExchange::Queued);
+    const qlonglong retained = client.bufferedWriteBytes();
+    QSignalSpy overflow(&client, &QAmqpClient::writeQueueOverflow);
+    QSignalSpy discarded(&client, &QAmqpClient::writeQueueDiscarded);
+    quint64 observedOverflows = 0, observedDiscards = 0, observedBytes = 0;
+    QObject::connect(&client, &QAmqpClient::writeQueueOverflow, &client,
+                     [&](qlonglong) {
+        QCOMPARE(client.writeQueueOverflowCount(), ++observedOverflows);
+    });
+    QObject::connect(&client, &QAmqpClient::writeQueueDiscarded, &client,
+                     [&](qlonglong bytes) {
+        observedBytes += quint64(bytes);
+        QCOMPARE(client.writeQueueDiscardCount(), ++observedDiscards);
+        QCOMPARE(client.discardedWriteBytes(), observedBytes);
+    });
+    for (int cycle = 0; cycle < 2; ++cycle) {
+        QVERIFY(connectControlWriter(client, server));
+        static_cast<PartialWriteSocket *>(writer.socket)->maximumWriteSize = maximumWriteSize;
+        writer.connected = true;
+        const QByteArray payload(128 * 1024 + cycle, 'p');
+        QVERIFY(writer.sendFrameBatch(payload));
+        QCOMPARE(writer.socketPendingBytes, qint64(payload.size()));
+        QCOMPARE(writer.inFlightWrites.isEmpty(), maximumWriteSize == 0);
+        client.setMaxWriteQueueBytes(client.bufferedWriteBytes());
+        QVERIFY(!writer.reserveWriteBytes(1));
+        QVERIFY(!writer.reserveWriteBytes(1));
+        QVERIFY(!writer.sendFrameBatch("overflow"));
+        QCOMPARE(overflow.count(), (cycle + 1) * 3);
+        client.setMaxWriteQueueBytes(16 * 1024 * 1024);
+        writer.socket->abort();
+        QCOMPARE(discarded.count(), cycle + 1);
+        QCOMPARE(discarded.last().at(0).toLongLong(), qlonglong(payload.size()));
+        QCOMPARE(client.bufferedWriteBytes(), retained);
+        writer._q_socketDisconnected();
+        QCOMPARE(discarded.count(), cycle + 1);
+    }
+    QCOMPARE(deferred->cancelPendingPublishes(), 1);
+    QCOMPARE(client.bufferedWriteBytes(), qlonglong(0));
+    QCOMPARE(client.writeQueueDiscardCount(), quint64(2));
+    QCOMPARE(client.discardedWriteBytes(), observedBytes);
+    ControlTestClient other;
+    QCOMPARE(other.writeQueueOverflowCount(), quint64(0));
+    QCOMPARE(other.writeQueueDiscardCount(), quint64(0));
+    QCOMPARE(other.discardedWriteBytes(), quint64(0));
+}
+
+void tst_QAMQPFlow::writerDiagnosticSaturation()
+{
+    ControlTestClient client;
+    QAmqpClientPrivate &writer = *client.state();
+    const quint64 maximum = (std::numeric_limits<quint64>::max)();
+    writer.writeQueueOverflows = maximum - 1;
+    writer.writeQueueDiscards = maximum - 1;
+    writer.discardedWriteBytes = maximum - 4;
+    client.setMaxWriteQueueBytes(0);
+    QSignalSpy overflow(&client, &QAmqpClient::writeQueueOverflow);
+    QSignalSpy discarded(&client, &QAmqpClient::writeQueueDiscarded);
+    for (int cycle = 0; cycle < 2; ++cycle) {
+        QVERIFY(!writer.reserveWriteBytes(1));
+        QCOMPARE(client.writeQueueOverflowCount(), maximum);
+        writer.socketPendingBytes = 3;
+        writer.bufferedWriteBytes = 3;
+        writer._q_socketDisconnected();
+        QCOMPARE(client.writeQueueDiscardCount(), maximum);
+        QCOMPARE(client.discardedWriteBytes(), cycle == 0 ? maximum - 1 : maximum);
+    }
+    QCOMPARE(overflow.count(), 2);
+    QCOMPARE(discarded.count(), 2);
 }
 
 QTEST_APPLESS_MAIN(tst_QAMQPFlow)

@@ -1,6 +1,6 @@
 #ifndef QAMQPCLIENT_P_H
 /* Fork modifications Copyright (C) 2026 Fabian Suhr (YearsLaterFixed).
- * Modified: 2026-11-04. Upstream: https://github.com/mbroadst/qamqp
+ * Modified: 2026-12-08. Upstream: https://github.com/mbroadst/qamqp
  * Fork/Contact: https://github.com/YearsLaterFixed/qamqp
  * See LICENSING.md at repository root for inherited rights and notices. */
 #define QAMQPCLIENT_P_H
@@ -73,6 +73,10 @@ public:
     static bool validateMethodArguments(const QAmqpMethodFrame &frame);
 
     void closeConnection();
+    void cancelReconnect();
+    void scheduleReconnect(int delay);
+    void notifyReconnectScheduled(quint64 generation);
+    void reconnect();
 
     // private slots
     void _q_socketConnected();
@@ -117,6 +121,16 @@ public:
     int timeout;
     bool connecting;
     bool useSsl;
+    bool reconnectAllowed;
+    bool reconnectPending;
+    bool reconnectNotified;
+    int reconnectDelay;
+    quint64 reconnectGeneration;
+    quint64 reconnectAttempt;
+    quint64 reconnectAttempts;
+    quint64 writeQueueOverflows;
+    quint64 writeQueueDiscards;
+    quint64 discardedWriteBytes;
 
     QSslSocket *socket;
     enum { ControlWriteQueueBytes = 64 * 1024 };
