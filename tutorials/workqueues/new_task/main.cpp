@@ -43,8 +43,12 @@ private Q_SLOTS:
         else
             message = qApp->arguments().at(1);
 
-        defaultExchange->publish(message, "task_queue", properties);
-        qDebug(" [x] Sent '%s'", message.toLatin1().constData());
+        const QAmqpExchange::PublishResult result =
+            defaultExchange->publish(message, "task_queue", properties);
+        if (result == QAmqpExchange::AcceptedForWrite || result == QAmqpExchange::Queued)
+            qDebug(" [x] Publish accepted locally: '%s'", message.toLatin1().constData());
+        else
+            qWarning(" [!] Publish was not accepted for writing");
         m_client.disconnectFromHost();
     }
 

@@ -33,8 +33,12 @@ private Q_SLOTS:
         if (!queue)
             return;
         QAmqpExchange *defaultExchange = m_client.createExchange();
-        defaultExchange->publish("Hello World!", "hello");
-        qDebug() << " [x] Sent 'Hello World!'";
+        const QAmqpExchange::PublishResult result =
+            defaultExchange->publish("Hello World!", "hello");
+        if (result == QAmqpExchange::AcceptedForWrite || result == QAmqpExchange::Queued)
+            qDebug() << " [x] Publish accepted locally: 'Hello World!'";
+        else
+            qWarning() << " [!] Publish was not accepted for writing";
         m_client.disconnectFromHost();
     }
 

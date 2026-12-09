@@ -1,9 +1,9 @@
-#include <float.h>
 /* Fork modifications Copyright (C) 2026 Fabian Suhr (YearsLaterFixed).
- * Modified: 2026-11-04. Upstream: https://github.com/mbroadst/qamqp
+ * Modified: 2026-12-09. Upstream: https://github.com/mbroadst/qamqp
  * Fork/Contact: https://github.com/YearsLaterFixed/qamqp
  * See LICENSING.md at repository root for inherited rights and notices. */
 
+#include <limits>
 #include <QDateTime>
 #include <QDebug>
 #include <QIODevice>
@@ -126,35 +126,47 @@ void QAmqpTable::writeFieldValue(QDataStream &stream, const QVariant &value)
     case QMetaType::QByteArray:
         type = QAmqpMetaType::Bytes;
         break;
+    case QMetaType::SChar:
+    case QMetaType::Short:
     case QMetaType::Int:
     {
-        int i = qAbs(value.toInt());
-        if (i <= qint8(SCHAR_MAX)) {
+        const int number = value.toInt();
+        if (number >= std::numeric_limits<qint8>::min() &&
+            number <= std::numeric_limits<qint8>::max()) {
             type = QAmqpMetaType::ShortShortInt;
-        } else if (i <= qint16(SHRT_MAX)) {
+        } else if (number >= std::numeric_limits<qint16>::min() &&
+                   number <= std::numeric_limits<qint16>::max()) {
             type = QAmqpMetaType::ShortInt;
         } else {
             type = QAmqpMetaType::LongInt;
         }
     }
         break;
+    case QMetaType::UChar:
     case QMetaType::UShort:
-        type = QAmqpMetaType::ShortInt;
-        break;
     case QMetaType::UInt:
     {
-        int i = value.toInt();
-        if (i <= qint8(SCHAR_MAX)) {
+        const uint number = value.toUInt();
+        if (number <= uint(std::numeric_limits<qint8>::max())) {
             type = QAmqpMetaType::ShortShortInt;
-        } else if (i <= qint16(SHRT_MAX)) {
+        } else if (number <= uint(std::numeric_limits<qint16>::max())) {
             type = QAmqpMetaType::ShortInt;
-        } else {
+        } else if (number <= uint(std::numeric_limits<qint32>::max())) {
             type = QAmqpMetaType::LongInt;
+        } else {
+            type = QAmqpMetaType::LongLongInt;
         }
     }
         break;
     case QMetaType::LongLong:
+        type = QAmqpMetaType::LongLongInt;
+        break;
     case QMetaType::ULongLong:
+        if (value.toULongLong() > qulonglong(std::numeric_limits<qlonglong>::max())) {
+            qAmqpDebug() << Q_FUNC_INFO << "unsigned integer exceeds RabbitMQ field range";
+            stream.setStatus(QDataStream::WriteFailed);
+            return;
+        }
         type = QAmqpMetaType::LongLongInt;
         break;
     case QMetaType::QString:
@@ -163,8 +175,11 @@ void QAmqpTable::writeFieldValue(QDataStream &stream, const QVariant &value)
     case QMetaType::QDateTime:
         type = QAmqpMetaType::Timestamp;
         break;
+    case QMetaType::Float:
+        type = QAmqpMetaType::Float;
+        break;
     case QMetaType::Double:
-        type = value.toDouble() > FLT_MAX ? QAmqpMetaType::Double : QAmqpMetaType::Float;
+        type = QAmqpMetaType::Double;
         break;
     case QMetaType::QVariantHash:
         type = QAmqpMetaType::Hash;
@@ -185,6 +200,7 @@ void QAmqpTable::writeFieldValue(QDataStream &stream, const QVariant &value)
         }
 
         qAmqpDebug() << Q_FUNC_INFO << "unhandled type: " << value.userType();
+        stream.setStatus(QDataStream::WriteFailed);
         return;
     }
 
@@ -272,11 +288,11 @@ void QAmqpTable::writeFieldValue(QDataStream &stream, QAmqpMetaType::ValueType t
     }
         break;
     case QAmqpMetaType::Void:
-        stream << qint32(0);
         break;
 
     default:
         qAmqpDebug() << Q_FUNC_INFO << "unhandled type: " << type;
+        stream.setStatus(QDataStream::WriteFailed);
     }
 }
 
@@ -300,8 +316,8 @@ QVariant QAmqpTable::readFieldValue(QDataStream &stream, QAmqpMetaType::ValueTyp
 
     case QAmqpMetaType::ShortShortInt:
     {
-        char octet = 0;
-        stream.readRawData(&octet, sizeof(octet));
+        qint8 octet = 0;
+        stream >> octet;
         return QVariant::fromValue<int>(octet);
     }
     case QAmqpMetaType::ShortInt:

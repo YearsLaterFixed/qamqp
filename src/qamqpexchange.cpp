@@ -1,6 +1,6 @@
 #include <QEventLoop>
 /* Fork modifications Copyright (C) 2026 Fabian Suhr (YearsLaterFixed).
- * Modified: 2026-11-04. Upstream: https://github.com/mbroadst/qamqp
+ * Modified: 2026-12-09. Upstream: https://github.com/mbroadst/qamqp
  * Fork/Contact: https://github.com/YearsLaterFixed/qamqp
  * See LICENSING.md at repository root for inherited rights and notices. */
 #include <QDataStream>
@@ -15,6 +15,43 @@
 #include "qamqpqueue.h"
 #include "qamqpglobal.h"
 #include "qamqpclient.h"
+
+namespace {
+bool hasInvalidTableKey(const QVariant &value, int depth = 0)
+{
+    if (depth >= 32)
+        return false;
+    if (value.userType() == QMetaType::QVariantHash) {
+        const QVariantHash hash = value.toHash();
+        for (QVariantHash::const_iterator it = hash.constBegin(); it != hash.constEnd(); ++it) {
+            if (!QAmqpFrame::isValidShortString(it.key()) || hasInvalidTableKey(it.value(), depth + 1))
+                return true;
+        }
+    } else if (value.userType() == QMetaType::QVariantList) {
+        const QVariantList list = value.toList();
+        foreach (const QVariant &entry, list) {
+            if (hasInvalidTableKey(entry, depth + 1))
+                return true;
+        }
+    }
+    return false;
+}
+
+bool hasInvalidContentShortString(const QAmqpContentFrame &frame)
+{
+    const QAmqpMessage::Property fields[] = {
+        QAmqpMessage::ContentType, QAmqpMessage::ContentEncoding,
+        QAmqpMessage::CorrelationId, QAmqpMessage::ReplyTo, QAmqpMessage::Expiration,
+        QAmqpMessage::MessageId, QAmqpMessage::Type, QAmqpMessage::UserId,
+        QAmqpMessage::AppId, QAmqpMessage::ClusterID
+    };
+    for (QAmqpMessage::Property field : fields) {
+        if (!QAmqpFrame::isValidShortString(frame.property(field).toString()))
+            return true;
+    }
+    return hasInvalidTableKey(frame.property(QAmqpMessage::Headers));
+}
+}
 
 QString QAmqpExchangePrivate::typeToString(QAmqpExchange::ExchangeType type)
 {
@@ -387,7 +424,8 @@ QAmqpExchange::PublishResult QAmqpExchange::publish(
         validationFrame.setProperty(validationIt.key(), validationIt.value());
     validationFrame.setBodySize(message.size());
     if (validationFrame.size() < 0) {
-        Q_EMIT publishRejected(InvalidShortString);
+        Q_EMIT publishRejected(hasInvalidContentShortString(validationFrame)
+                               ? InvalidShortString : EncodingFailed);
         return RejectedInvalid;
     }
     if (message.size() > d->client->maxWriteQueueBytes())
@@ -406,8 +444,10 @@ QAmqpExchange::PublishResult QAmqpExchange::publish(
     publish.mimeType.clear();
     publish.headers.clear();
     publish.properties.clear();
-    if (publish.encoded.isEmpty())
-        return RejectedLimit;
+    if (publish.encoded.isEmpty()) {
+        Q_EMIT publishRejected(EncodingFailed);
+        return RejectedInvalid;
+    }
 
     const bool deferred = QAmqpExchangePrivate::shouldDeferPublish(d->opened, d->flowActive);
     const qint32 frameLimit = deferred ? AMQP_FRAME_MIN_SIZE : d->client->frameMax();

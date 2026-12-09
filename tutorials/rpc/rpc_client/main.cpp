@@ -8,6 +8,7 @@ int main(int argc, char **argv)
     if (!client.connectToServer())
         return EXIT_FAILURE;
 
-    client.call(30);
+    if (!client.call(30))
+        return EXIT_FAILURE;
     return app.exec();
 }

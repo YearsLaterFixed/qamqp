@@ -1,7 +1,8 @@
 #include <QtTest/QtTest>
 /* Fork modifications Copyright (C) 2026 Fabian Suhr (YearsLaterFixed).
- * Modified: 2026-12-08. See LICENSING.md at repository root for inherited rights.
+ * Modified: 2026-12-09. See LICENSING.md at repository root for inherited rights.
  * Fork/Contact: https://github.com/YearsLaterFixed/qamqp */
+#include <QDate>
 #include <QRandomGenerator>
 #include <QSslSocket>
 #include <QTcpServer>
@@ -12,6 +13,7 @@
 #include "qamqpclient_p.h"
 #include "qamqpclient.h"
 #include "qamqpexchange.h"
+#include "qamqpexchange_p.h"
 #include "qamqpqueue.h"
 #include "qamqpqueue_p.h"
 #include "qamqptable.h"
@@ -31,6 +33,8 @@ private Q_SLOTS:
     void shortStringWriteBoundaries();
     void invalidShortStringFramesAreNotWritten();
     void publishRejectsInvalidShortStrings();
+    void publishRejectsInvalidTableValues();
+    void declarationsRejectInvalidTableValues();
 
     void fieldSizeBoundaries_data();
     void fieldSizeBoundaries();
@@ -47,6 +51,10 @@ private Q_SLOTS:
     void invalidMethodValues();
     void unsignedTuneValuesRemainValid();
     void deeplyNestedArray();
+    void tableNumericValuesRoundTrip();
+    void tableVoidValueRoundTrip();
+    void unsupportedTableValuesFailSerialization();
+    void defaultMessageIsNotRedelivered();
 
     void messageBodySize_data();
     void messageBodySize();
@@ -197,6 +205,8 @@ void tst_QAMQPParser::publishRejectsInvalidShortStrings()
     QCOMPARE(exchange->publish(QByteArray("payload"), "valid-key", "text/plain", headers),
              QAmqpExchange::RejectedInvalid);
     QCOMPARE(rejected.count(), 3);
+    QCOMPARE(rejected.last().at(0).value<QAmqpExchange::PublishError>(),
+             QAmqpExchange::InvalidShortString);
 
     QAmqpMessage::PropertyHash properties;
     properties.insert(QAmqpMessage::CorrelationId, QString(256, QLatin1Char('c')));
@@ -209,6 +219,40 @@ void tst_QAMQPParser::publishRejectsInvalidShortStrings()
              QAmqpExchange::Queued);
     QCOMPARE(rejected.count(), 4);
     QVERIFY(client.bufferedWriteBytes() > 0);
+}
+
+void tst_QAMQPParser::publishRejectsInvalidTableValues()
+{
+    QAmqpClient client;
+    QAmqpExchange *exchange = client.createExchange("valid-exchange");
+    QSignalSpy rejected(exchange, &QAmqpExchange::publishRejected);
+    QAmqpTable headers;
+    headers.insert("invalid", QVariantList() << QDate(2026, 12, 9));
+    QCOMPARE(exchange->publish(QByteArray("payload"), "key", "text/plain", headers),
+             QAmqpExchange::RejectedInvalid);
+    QCOMPARE(rejected.count(), 1);
+    QCOMPARE(rejected.last().at(0).value<QAmqpExchange::PublishError>(),
+             QAmqpExchange::EncodingFailed);
+    QCOMPARE(client.bufferedWriteBytes(), qlonglong(0));
+
+    QAmqpMessage::PropertyHash properties;
+    headers.insert("invalid", QVariant::fromValue(std::numeric_limits<qulonglong>::max()));
+    properties.insert(QAmqpMessage::Headers, headers);
+    QCOMPARE(exchange->publish(QByteArray("payload"), "key", "text/plain", properties),
+             QAmqpExchange::RejectedInvalid);
+    QCOMPARE(rejected.count(), 2);
+    QCOMPARE(rejected.last().at(0).value<QAmqpExchange::PublishError>(),
+             QAmqpExchange::EncodingFailed);
+    QCOMPARE(client.bufferedWriteBytes(), qlonglong(0));
+
+    QVariantHash nested;
+    nested.insert(QString(256, QLatin1Char('k')), 1);
+    headers.clear();
+    headers.insert("nested", QVariantList() << nested);
+    QCOMPARE(exchange->publish(QByteArray("payload"), "key", "text/plain", headers),
+             QAmqpExchange::RejectedInvalid);
+    QCOMPARE(rejected.last().at(0).value<QAmqpExchange::PublishError>(),
+             QAmqpExchange::InvalidShortString);
 }
 
 void tst_QAMQPParser::fieldSizeBoundaries_data()
@@ -740,6 +784,113 @@ void tst_QAMQPParser::deeplyNestedArray()
     QCOMPARE(in.status(), QDataStream::ReadCorruptData);
 }
 
+void tst_QAMQPParser::tableNumericValuesRoundTrip()
+{
+    QAmqpTable values;
+    values.insert("int-min", std::numeric_limits<int>::min());
+    values.insert("uint-max", std::numeric_limits<uint>::max());
+    values.insert("ushort-max", std::numeric_limits<ushort>::max());
+    values.insert("signed-byte-min", QVariant::fromValue(std::numeric_limits<qint8>::min()));
+    values.insert("unsigned-byte-max", QVariant::fromValue(std::numeric_limits<quint8>::max()));
+    values.insert("signed-short-min", QVariant::fromValue(std::numeric_limits<qint16>::min()));
+    values.insert("longlong-min", std::numeric_limits<qlonglong>::min());
+    values.insert("ulonglong-max", qulonglong(std::numeric_limits<qlonglong>::max()));
+    values.insert("double-precision", 1.23456789012345);
+    values.insert("large-negative-double", -1e100);
+    values.insert("float", QVariant::fromValue(float(1.25)));
+
+    QByteArray encoded;
+    QDataStream out(&encoded, QIODevice::WriteOnly);
+    out << values;
+    QCOMPARE(out.status(), QDataStream::Ok);
+
+    QDataStream in(encoded);
+    QAmqpTable decoded;
+    in >> decoded;
+    QCOMPARE(in.status(), QDataStream::Ok);
+    QCOMPARE(decoded.value("int-min").toInt(), std::numeric_limits<int>::min());
+    QCOMPARE(decoded.value("uint-max").toUInt(), std::numeric_limits<uint>::max());
+    QCOMPARE(decoded.value("ushort-max").toUInt(), uint(std::numeric_limits<ushort>::max()));
+    QCOMPARE(decoded.value("signed-byte-min").toInt(), int(std::numeric_limits<qint8>::min()));
+    QCOMPARE(decoded.value("unsigned-byte-max").toUInt(), uint(std::numeric_limits<quint8>::max()));
+    QCOMPARE(decoded.value("signed-short-min").toInt(), int(std::numeric_limits<qint16>::min()));
+    QCOMPARE(decoded.value("longlong-min").toLongLong(), std::numeric_limits<qlonglong>::min());
+    QCOMPARE(decoded.value("ulonglong-max").toULongLong(),
+             qulonglong(std::numeric_limits<qlonglong>::max()));
+    QCOMPARE(decoded.value("double-precision").toDouble(), 1.23456789012345);
+    QCOMPARE(decoded.value("large-negative-double").toDouble(), -1e100);
+    QCOMPARE(decoded.value("float").toFloat(), float(1.25));
+
+    const QList<QPair<QVariant, QByteArray> > wireCases = {
+        qMakePair(QVariant(-128), QByteArray::fromHex("6280")),
+        qMakePair(QVariant(128u), QByteArray::fromHex("730080")),
+        qMakePair(QVariant(65535u), QByteArray::fromHex("490000ffff")),
+        qMakePair(QVariant(std::numeric_limits<uint>::max()),
+                  QByteArray::fromHex("6c00000000ffffffff")),
+        qMakePair(QVariant::fromValue(qulonglong(std::numeric_limits<qlonglong>::max())),
+                  QByteArray::fromHex("6c7fffffffffffffff"))
+    };
+    for (const auto &wireCase : wireCases) {
+        QByteArray actual;
+        QDataStream field(&actual, QIODevice::WriteOnly);
+        QAmqpTable::writeFieldValue(field, wireCase.first);
+        QCOMPARE(field.status(), QDataStream::Ok);
+        QCOMPARE(actual, wireCase.second);
+    }
+}
+
+void tst_QAMQPParser::tableVoidValueRoundTrip()
+{
+    QAmqpTable values;
+    values.insert("void", QVariant());
+
+    QByteArray encoded;
+    QDataStream out(&encoded, QIODevice::WriteOnly);
+    out << values;
+    QCOMPARE(out.status(), QDataStream::Ok);
+
+    QDataStream in(encoded);
+    QAmqpTable decoded;
+    in >> decoded;
+    QCOMPARE(in.status(), QDataStream::Ok);
+    QVERIFY(decoded.contains("void"));
+    QVERIFY(!decoded.value("void").isValid());
+}
+
+void tst_QAMQPParser::unsupportedTableValuesFailSerialization()
+{
+    const QVariant unsupported = QDate(2026, 12, 9);
+    QAmqpTable tableValue;
+    tableValue.insert("date", unsupported);
+
+    QByteArray encodedTable;
+    QDataStream tableStream(&encodedTable, QIODevice::WriteOnly);
+    tableStream << tableValue;
+    QCOMPARE(tableStream.status(), QDataStream::WriteFailed);
+    QVERIFY(encodedTable.isEmpty());
+
+    QAmqpTable arrayValue;
+    arrayValue.insert("array", QVariantList() << unsupported);
+    QByteArray encodedArray;
+    QDataStream arrayStream(&encodedArray, QIODevice::WriteOnly);
+    arrayStream << arrayValue;
+    QCOMPARE(arrayStream.status(), QDataStream::WriteFailed);
+    QVERIFY(encodedArray.isEmpty());
+
+    tableValue.insert("date", QVariant::fromValue(qulonglong(std::numeric_limits<qlonglong>::max()) + 1));
+    QByteArray encodedOutOfRange;
+    QDataStream outOfRange(&encodedOutOfRange, QIODevice::WriteOnly);
+    outOfRange << tableValue;
+    QCOMPARE(outOfRange.status(), QDataStream::WriteFailed);
+    QVERIFY(encodedOutOfRange.isEmpty());
+}
+
+void tst_QAMQPParser::defaultMessageIsNotRedelivered()
+{
+    const QAmqpMessage message;
+    QVERIFY(!message.isRedelivered());
+}
+
 void tst_QAMQPParser::messageBodySize_data()
 {
     QTest::addColumn<qlonglong>("declaredBodySize");
@@ -850,6 +1001,35 @@ public:
         return handlers.isEmpty() ? nullptr : dynamic_cast<QAmqpQueuePrivate *>(handlers.first());
     }
 };
+
+void tst_QAMQPParser::declarationsRejectInvalidTableValues()
+{
+    PartialDeliveryClient client;
+    QSignalSpy errors(&client, SIGNAL(error(QAMQP::Error)));
+    QAmqpTable arguments;
+    arguments.insert("invalid", QDate(2026, 12, 9));
+
+    QAmqpQueue *queue = client.createQueue("queue");
+    QAmqpQueuePrivate *queueState = client.queueState(queue);
+    QVERIFY(queueState);
+    queueState->opened = true;
+    queue->declare(QAmqpQueue::NoOptions, arguments);
+    QCOMPARE(errors.count(), 1);
+    QCOMPARE(client.error(), QAMQP::FrameError);
+    queue->bind("exchange", "key", false, arguments);
+    QCOMPARE(errors.count(), 2);
+
+    QAmqpExchange *exchange = client.createExchange("exchange");
+    const auto handlers = client.state()->methodHandlersByChannel.value(exchange->channelNumber());
+    QVERIFY(!handlers.isEmpty());
+    QAmqpExchangePrivate *exchangeState = dynamic_cast<QAmqpExchangePrivate *>(handlers.first());
+    QVERIFY(exchangeState);
+    exchangeState->opened = true;
+    exchange->declare(QAmqpExchange::Direct, QAmqpExchange::NoOptions, arguments);
+    QCOMPARE(errors.count(), 3);
+    QCOMPARE(client.error(), QAMQP::FrameError);
+    QCOMPARE(client.bufferedWriteBytes(), qlonglong(0));
+}
 
 static void deliverMessage(QAmqpQueuePrivate &queue, qulonglong deliveryTag)
 {

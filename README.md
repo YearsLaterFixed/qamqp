@@ -439,7 +439,11 @@ Automatic reconnect is scheduled when enabled. Control priority cannot make a
 stalled peer drain, and never introduces blocking writes or unbounded buffering.
 Short strings exceeding 255 UTF-8 bytes are rejected before admission, without
 truncation or a write reservation. Invalid publishes return `RejectedInvalid`
-and emit `publishRejected(InvalidShortString)` once.
+and emit `publishRejected(InvalidShortString)` for oversized short strings or
+`publishRejected(EncodingFailed)` for unsupported table values.
+RabbitMQ table integers are signed: unsigned values up to the signed 64-bit
+maximum are encoded without loss; larger unsigned 64-bit values are rejected.
+Invalid table arguments in declarations and bindings emit client `FrameError`.
 Deferred publishes retain their payload and serialized method/header frames,
 not body frames built for an earlier connection. Admission reserves twice the
 worst-case wire size at the AMQP minimum frame limit (4096 bytes, including
@@ -501,8 +505,8 @@ contracts above take precedence over historical platform/support claims.
 | ---    | ---       |
 | connection.start      | ✓ |
 | connection.start-ok   | ✓ |
-| connection.secure     | ✓ |
-| connection.secure-ok  | ✓ |
+| connection.secure     | X |
+| connection.secure-ok  | X |
 | connection.tune       | ✓ |
 | connection.tune-ok    | ✓ |
 | connection.open       | ✓ |
@@ -558,7 +562,7 @@ contracts above take precedence over historical platform/support claims.
 | basic.get-empty       | ✓ |
 | basic.ack             | ✓ |
 | basic.reject          | ✓ |
-| basic.recover         | ✓ |
+| basic.recover         | X |
 
 #### tx
 | method | supported |
