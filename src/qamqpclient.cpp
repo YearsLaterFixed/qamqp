@@ -516,12 +516,18 @@ void QAmqpClientPrivate::reconnect()
 
 void QAmqpClientPrivate::_q_connect()
 {
+    Q_Q(QAmqpClient);
+    QPointer<QAmqpClient> guard(q);
     cancelReconnect();
     if (socket->state() != QAbstractSocket::UnconnectedState) {
         qAmqpDebug() << Q_FUNC_INFO << "socket already connected, disconnecting..";
         _q_disconnect();
+        if (!guard)
+            return;
         // We need to explicitly close connection here because either way it will not be closed until we receive closeOk
         closeConnection();
+        if (!guard)
+            return;
     }
 
     if (const QAmqpPlainAuthenticator *a = dynamic_cast<const QAmqpPlainAuthenticator*>(authenticator.data())) {
@@ -569,6 +575,7 @@ void QAmqpClientPrivate::_q_socketDisconnected()
     stopHeartbeatTimers();
     pendingChannelCloses.clear();
     Q_Q(QAmqpClient);
+    QPointer<QAmqpClient> guard(q);
     buffer.clear();
     const qint64 discardedBytes = socketPendingBytes;
     pendingWrites.clear();
@@ -583,6 +590,8 @@ void QAmqpClientPrivate::_q_socketDisconnected()
         writeQueueDiscards = saturatingAdd(writeQueueDiscards);
         discardedWriteBytes = saturatingAdd(discardedWriteBytes, quint64(discardedBytes));
         Q_EMIT q->writeQueueDiscarded(discardedBytes);
+        if (!guard)
+            return;
     }
     resetChannelState();
     if (connected)
@@ -629,6 +638,8 @@ void QAmqpClientPrivate::_q_checkHeartbeat()
 
 void QAmqpClientPrivate::_q_socketError(QAbstractSocket::SocketError error)
 {
+    Q_Q(QAmqpClient);
+    QPointer<QAmqpClient> guard(q);
     if(reconnectFixedTimeout == false)
     {
         if (timeout <= 0) {
@@ -659,6 +670,8 @@ void QAmqpClientPrivate::_q_socketError(QAbstractSocket::SocketError error)
     if (socket->state() == QAbstractSocket::ConnectedState ||
         socket->state() == QAbstractSocket::ConnectingState) {
         socket->abort();
+        if (!guard)
+            return;
     }
 
     errorString = socket->errorString();
@@ -919,7 +932,11 @@ bool QAmqpClientPrivate::enqueueWrite(const QByteArray &data, qint64 reservedByt
         pendingWrites.enqueue(pending);
         socketPendingBytes += actualBytes;
     }
+    Q_Q(QAmqpClient);
+    QPointer<QAmqpClient> guard(q);
     flushPendingWrites();
+    if (!guard)
+        return false;
     return !control || socket->state() == QAbstractSocket::ConnectedState;
 }
 
@@ -945,11 +962,14 @@ bool QAmqpClientPrivate::canSendControl(int index) const
 void QAmqpClientPrivate::failControlWrite(const QString &reason)
 {
     Q_Q(QAmqpClient);
+    QPointer<QAmqpClient> guard(q);
     error = QAMQP::ResourceError;
     errorString = reason;
     if (controlWriteTimer)
         controlWriteTimer->stop();
     socket->abort();
+    if (!guard)
+        return;
     scheduleReconnect(qMax(1000, timeout));
     Q_EMIT q->error(error);
 }
@@ -1032,6 +1052,8 @@ void QAmqpClientPrivate::flushPendingWrites()
 
 void QAmqpClientPrivate::_q_bytesWritten(qint64 bytes)
 {
+    Q_Q(QAmqpClient);
+    QPointer<QAmqpClient> guard(q);
     bool controlProgress = false;
     while (bytes > 0 && !inFlightWrites.isEmpty()) {
         WriteSegment &segment = inFlightWrites.head();
@@ -1053,15 +1075,20 @@ void QAmqpClientPrivate::_q_bytesWritten(qint64 bytes)
     else if (controlProgress && controlWriteTimer)
         controlWriteTimer->start(heartbeatDelay ? qMin(30000, int(heartbeatDelay) * 1000) : 30000);
     flushPendingWrites();
-    flushDeferredPublishes();
+    if (guard)
+        flushDeferredPublishes();
 }
 
 void QAmqpClientPrivate::flushDeferredPublishes()
 {
+    Q_Q(QAmqpClient);
+    QPointer<QAmqpClient> guard(q);
     foreach (const QString &exchangeName, exchanges.channels()) {
         QAmqpExchange *exchange = qobject_cast<QAmqpExchange *>(exchanges.get(exchangeName));
         if (exchange)
             exchange->d_func()->flushPendingPublishes();
+        if (!guard)
+            return;
     }
 }
 
@@ -1212,6 +1239,7 @@ void QAmqpClientPrivate::closeOk(const QAmqpMethodFrame &frame)
 void QAmqpClientPrivate::close(const QAmqpMethodFrame &frame)
 {
     Q_Q(QAmqpClient);
+    QPointer<QAmqpClient> guard(q);
     QByteArray data = frame.arguments();
     QDataStream stream(&data, QIODevice::ReadOnly);
     qint16 code = 0, classId, methodId;
@@ -1228,11 +1256,14 @@ void QAmqpClientPrivate::close(const QAmqpMethodFrame &frame)
         error = checkError;
         errorString = qPrintable(text);
         Q_EMIT q->error(error);
+        if (!guard)
+            return;
 
         // if it was a force disconnect, simulate receiving a closeOk
         if (checkError == QAMQP::ConnectionForcedError) {
           closeConnection();
-          scheduleReconnect(timeout);
+          if (guard)
+              scheduleReconnect(timeout);
 
           return;
         }
@@ -1240,12 +1271,15 @@ void QAmqpClientPrivate::close(const QAmqpMethodFrame &frame)
 
     connected = false;
     Q_EMIT q->disconnected();
+    if (!guard)
+        return;
 
     // complete handshake
     QAmqpMethodFrame closeOkFrame(QAmqpFrame::Connection, QAmqpClientPrivate::miCloseOk);
     qAmqpDebug("<- connection#closeOk()");
     sendFrame(closeOkFrame);
-    closeConnection();
+    if (guard)
+        closeConnection();
 }
 
 void QAmqpClientPrivate::startOk()

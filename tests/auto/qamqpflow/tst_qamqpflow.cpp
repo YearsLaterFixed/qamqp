@@ -1,6 +1,6 @@
 #include <QtTest/QtTest>
 /* Fork modifications Copyright (C) 2026 Fabian Suhr (YearsLaterFixed).
- * Modified: 2026-12-08. See LICENSING.md at repository root for inherited rights.
+ * Modified: 2026-12-09. See LICENSING.md at repository root for inherited rights.
  * Fork/Contact: https://github.com/YearsLaterFixed/qamqp */
 #include <QTcpServer>
 #include <QTcpSocket>
@@ -49,6 +49,10 @@ class tst_QAMQPFlow : public QObject
     Q_OBJECT
 private Q_SLOTS:
     void serverInitiatedFlow();
+    void channelCallbackDestruction_data();
+    void channelCallbackDestruction();
+    void clientCallbackDestruction_data();
+    void clientCallbackDestruction();
     void publishDeferral_data();
     void publishDeferral();
     void pendingPublishAdmission();
@@ -393,6 +397,263 @@ static QByteArray encodeFrame(const QAmqpFrame &frame)
     QDataStream stream(&bytes, QIODevice::WriteOnly);
     stream << frame;
     return bytes;
+}
+
+void tst_QAMQPFlow::channelCallbackDestruction_data()
+{
+    QTest::addColumn<QString>("notification");
+    QTest::addColumn<bool>("exchange");
+    QTest::addColumn<int>("action");
+    const QStringList notifications = {
+        "opened", "flow-changed", "paused", "resumed", "error", "closed", "close-ok"
+    };
+    const QStringList actions = {"delete-channel", "delete-client", "keep-alive"};
+    for (const QString &notification : notifications) {
+        for (bool exchange : {false, true}) {
+            for (int action = 0; action < actions.size(); ++action) {
+                const QByteArray name = (notification + (exchange ? "-exchange-" : "-queue-")
+                                         + actions[action]).toLatin1();
+                QTest::newRow(name.constData()) << notification << exchange << action;
+            }
+        }
+    }
+    QTest::newRow("opened-queue-deleteLater-channel") << QString("opened") << false << 3;
+    QTest::newRow("opened-exchange-deleteLater-client") << QString("opened") << true << 4;
+}
+
+void tst_QAMQPFlow::channelCallbackDestruction()
+{
+    QFETCH(QString, notification);
+    QFETCH(bool, exchange);
+    QFETCH(int, action);
+    int argc = 0;
+    char *argv[] = {nullptr};
+    QCoreApplication app(argc, argv);
+    QObject owner;
+    QPointer<ControlTestClient> client = new ControlTestClient;
+    client->setParent(&owner);
+    QPointer<QAmqpChannel> channel;
+    if (exchange)
+        channel = client->createExchange("callback-channel");
+    else
+        channel = client->createQueue("callback-channel");
+    QVERIFY(channel);
+    const quint16 number = channel->channelNumber();
+    const auto handlers = client->state()->methodHandlersByChannel.value(number);
+    QCOMPARE(handlers.size(), 1);
+    auto *state = dynamic_cast<QAmqpChannelPrivate *>(handlers.first());
+    QVERIFY(state);
+    state->opened = notification != "opened";
+    state->flowActive = notification != "resumed";
+    QStringList events;
+    int callbacks = 0;
+    const QString trigger = notification == "close-ok" ? "closed" : notification;
+    const auto notify = [&](const QString &event) {
+        events.append(event);
+        if (event != trigger)
+            return;
+        ++callbacks;
+        if (action == 2)
+            return;
+        QObject *victim = action == 1 || action == 4
+            ? static_cast<QObject *>(client.data()) : channel.data();
+        if (action >= 3)
+            victim->deleteLater();
+        else
+            delete victim;
+    };
+    QObject::connect(channel, &QAmqpChannel::opened, &owner, [&] { notify("opened"); });
+    QObject::connect(channel, &QAmqpChannel::closed, &owner, [&] { notify("closed"); });
+    QObject::connect(channel, &QAmqpChannel::flowActiveChanged, &owner,
+                     [&](bool) { notify("flow-changed"); });
+    QObject::connect(channel, &QAmqpChannel::paused, &owner, [&] { notify("paused"); });
+    QObject::connect(channel, &QAmqpChannel::resumed, &owner, [&] { notify("resumed"); });
+    QObject::connect(channel, &QAmqpChannel::error, &owner,
+                     [&](QAMQP::Error) { notify("error"); });
+    const qint16 method = notification == "opened" ? QAmqpChannelPrivate::miOpenOk
+        : notification == "flow-changed" || notification == "paused" || notification == "resumed"
+            ? QAmqpChannelPrivate::miFlow
+            : notification == "close-ok" ? QAmqpChannelPrivate::miCloseOk
+                                         : QAmqpChannelPrivate::miClose;
+    QAmqpMethodFrame frame(QAmqpFrame::Channel, method);
+    frame.setChannel(number);
+    QByteArray arguments;
+    QDataStream out(&arguments, QIODevice::WriteOnly);
+    QStringList expected;
+    if (notification == "opened") {
+        QAmqpFrame::writeAmqpField(out, QAmqpMetaType::LongString, QString());
+        expected << "opened";
+    } else if (notification == "flow-changed" || notification == "paused" ||
+               notification == "resumed") {
+        out << quint8(notification == "resumed" ? 1 : 0);
+        expected << "flow-changed" << (notification == "resumed" ? "resumed" : "paused");
+    } else {
+        if (notification != "close-ok") {
+            out << quint16(notification == "error" ? QAMQP::AccessRefusedError : 200);
+            QAmqpFrame::writeAmqpField(out, QAmqpMetaType::ShortString, "test close");
+            out << quint16(0) << quint16(0);
+        }
+        if (notification == "error")
+            expected << "error";
+        expected << "closed";
+    }
+    frame.setArguments(arguments, out.status());
+    state->_q_method(frame);
+    QCOMPARE(callbacks, 1);
+    if (action <= 1)
+        expected = expected.mid(0, expected.indexOf(trigger) + 1);
+    QCOMPARE(events, expected);
+    if (action >= 3) {
+        QVERIFY(channel);
+        QVERIFY(client);
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    }
+    if (action == 1 || action == 4) {
+        QVERIFY(client.isNull());
+        QVERIFY(channel.isNull());
+    } else if (action == 2) {
+        QVERIFY(channel);
+        QCOMPARE(channel->isOpen(), notification != "error" &&
+                 notification != "closed" && notification != "close-ok");
+    } else {
+        QVERIFY(channel.isNull());
+        QVERIFY(client->state()->methodHandlersByChannel.value(number).isEmpty());
+        QVERIFY(client->state()->contentHandlerByChannel.value(number).isEmpty());
+        QVERIFY(client->state()->bodyHandlersByChannel.value(number).isEmpty());
+        QVERIFY(!client->state()->queues.contains("callback-channel"));
+        QVERIFY(!client->state()->exchanges.contains("callback-channel"));
+    }
+    delete client.data();
+}
+
+void tst_QAMQPFlow::clientCallbackDestruction_data()
+{
+    QTest::addColumn<QString>("scenario");
+    QTest::addColumn<int>("action");
+    const QStringList scenarios = {
+        "writer-discard", "socket-error", "control-failure", "connection-error",
+        "connection-disconnected", "forced-close", "enqueue-failure", "bytes-written-failure"
+    };
+    for (const QString &scenario : scenarios) {
+        QTest::newRow((scenario + "-delete-client").toLatin1().constData()) << scenario << 0;
+        QTest::newRow((scenario + "-keep-alive").toLatin1().constData()) << scenario << 1;
+    }
+    QTest::newRow("writer-discard-deleteLater") << QString("writer-discard") << 2;
+    QTest::newRow("control-failure-deleteLater") << QString("control-failure") << 2;
+    QTest::newRow("reconnect-writer-discard") << QString("reconnect-discard") << 0;
+}
+
+void tst_QAMQPFlow::clientCallbackDestruction()
+{
+    QFETCH(QString, scenario);
+    QFETCH(int, action);
+    int argc = 0;
+    char *argv[] = {nullptr};
+    QCoreApplication app(argc, argv);
+    QObject owner;
+    QPointer<ControlTestClient> client = new ControlTestClient;
+    client->setParent(&owner);
+    QPointer<QAmqpQueue> queue = client->createQueue("callback-queue");
+    QPointer<QAmqpExchange> exchange = client->createExchange("callback-exchange");
+    QVERIFY(queue);
+    QVERIFY(exchange);
+    QTcpServer server;
+    QVERIFY(connectControlWriter(*client, server));
+    auto *state = client->state();
+    auto *socket = static_cast<PartialWriteSocket *>(state->socket);
+    const bool discards = scenario == "writer-discard" || scenario == "socket-error" ||
+                          scenario == "control-failure" || scenario == "reconnect-discard";
+    if (discards) {
+        state->bufferedWriteBytes = 64;
+        state->socketPendingBytes = 64;
+    }
+    if (scenario == "bytes-written-failure") {
+        socket->maximumWriteSize = 0;
+        QVERIFY(state->sendFrame(QAmqpHeartbeatFrame()));
+    }
+    if (scenario == "enqueue-failure" || scenario == "bytes-written-failure")
+        socket->maximumWriteSize = -1;
+    if (scenario == "reconnect-discard")
+        socket->maximumWriteSize = 0;
+    const QString trigger = discards ? "discard"
+        : scenario == "connection-disconnected" || scenario == "forced-close"
+            ? "disconnected" : "error";
+    QStringList events;
+    int callbacks = 0;
+    const auto notify = [&](const QString &event) {
+        events.append(event);
+        if (event != trigger)
+            return;
+        ++callbacks;
+        if (action == 0)
+            delete client.data();
+        else if (action == 2)
+            client->deleteLater();
+    };
+    QObject::connect(client, &QAmqpClient::writeQueueDiscarded, &owner, [&](qlonglong bytes) {
+        QCOMPARE(bytes, qlonglong(64));
+        QCOMPARE(client->writeQueueDiscardCount(), quint64(1));
+        QCOMPARE(client->discardedWriteBytes(), quint64(64));
+        notify("discard");
+    });
+    QObject::connect(client, &QAmqpClient::disconnected, &owner, [&] { notify("disconnected"); });
+    QObject::connect(client, QOverload<QAMQP::Error>::of(&QAmqpClient::error), &owner,
+                     [&](QAMQP::Error) { notify("error"); });
+    QStringList expected;
+    if (scenario == "writer-discard") {
+        expected << "discard" << "disconnected";
+        state->_q_socketDisconnected();
+    } else if (scenario == "socket-error") {
+        expected << "discard" << "disconnected";
+        state->_q_socketError(QAbstractSocket::RemoteHostClosedError);
+    } else if (scenario == "control-failure") {
+        expected << "discard" << "disconnected" << "error";
+        state->failControlWrite("test control failure");
+    } else if (scenario == "reconnect-discard") {
+        expected << "discard";
+        state->_q_connect();
+    } else if (scenario == "enqueue-failure" || scenario == "bytes-written-failure") {
+        expected << "disconnected" << "error";
+        if (scenario == "enqueue-failure")
+            QVERIFY(!state->sendFrame(QAmqpHeartbeatFrame()));
+        else
+            state->_q_bytesWritten(0);
+    } else {
+        const quint16 code = scenario == "connection-error" ? QAMQP::AccessRefusedError
+            : scenario == "forced-close" ? QAMQP::ConnectionForcedError : 200;
+        QAmqpMethodFrame close(QAmqpFrame::Connection, QAmqpClientPrivate::miClose);
+        QByteArray arguments;
+        QDataStream out(&arguments, QIODevice::WriteOnly);
+        out << code;
+        QAmqpFrame::writeAmqpField(out, QAmqpMetaType::ShortString, "test close");
+        out << quint16(0) << quint16(0);
+        close.setArguments(arguments, out.status());
+        if (code != 200)
+            expected << "error";
+        expected << "disconnected";
+        if (code != QAMQP::ConnectionForcedError)
+            expected << "disconnected";
+        state->close(close);
+        if (client && action != 0)
+            QTRY_COMPARE(socket->state(), QAbstractSocket::UnconnectedState);
+    }
+    if (action == 0)
+        expected = expected.mid(0, expected.indexOf(trigger) + 1);
+    QCOMPARE(events, expected);
+    QCOMPARE(callbacks, action == 0 ? 1 : expected.count(trigger));
+    if (action == 2) {
+        QVERIFY(client);
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    }
+    if (action != 1) {
+        QVERIFY(client.isNull());
+        QVERIFY(queue.isNull());
+        QVERIFY(exchange.isNull());
+    } else {
+        QVERIFY(client);
+        QCOMPARE(client->bufferedWriteBytes(), qlonglong(0));
+    }
+    delete client.data();
 }
 
 void tst_QAMQPFlow::cancellingDeferredPublishesPreservesWriterBacklog()
