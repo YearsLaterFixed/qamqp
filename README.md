@@ -110,6 +110,9 @@ Set `BUILD_SHARED_LIBS=ON` for the shared ABI-1 library or `OFF` for static link
 Run the Git-free install/consumer gate with
 `QAMQP_EXPECT_VERSION=1.0.1 bash tests/files/ci/check-release.sh /tmp/qamqp-package-check`.
 
+Generate API reference from the repository root with `doxygen Doxyfile`.
+The HTML entry point is `build/html/index.html`.
+
 Incoming method validation covers connection start/secure/tune/open-ok/close,
 channel open-ok/flow/close, exchange and queue replies, basic delivery/get/return,
 consumer replies, publisher acknowledgements, confirm-select-ok, and transaction
