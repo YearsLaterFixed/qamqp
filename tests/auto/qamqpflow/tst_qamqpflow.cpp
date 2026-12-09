@@ -628,8 +628,7 @@ void tst_QAMQPFlow::clientCallbackDestruction()
         QAmqpFrame::writeAmqpField(out, QAmqpMetaType::ShortString, "test close");
         out << quint16(0) << quint16(0);
         close.setArguments(arguments, out.status());
-        if (code != 200)
-            expected << "error";
+        expected << "error";
         expected << "disconnected";
         if (code != QAMQP::ConnectionForcedError)
             expected << "disconnected";
