@@ -57,6 +57,8 @@ private Q_SLOTS:
     void receiveOverflowRecovery_data();
     void receiveOverflowRecovery();
     void discardCountersArePerQueue();
+    void multiQueueOverflowIsolation_data();
+    void multiQueueOverflowIsolation();
     void publishAdmissionIsNotBrokerConfirmation();
 
 private:
@@ -287,6 +289,167 @@ void tst_QAMQPQueue::discardCountersArePerQueue()
         QCOMPARE(queue->discardedMessageCount(QAmqpQueue::BufferedMessageCountLimitExceeded),
                  quint64(index == 0 ? 2 : 1));
     }
+}
+
+void tst_QAMQPQueue::multiQueueOverflowIsolation_data()
+{
+    QTest::addColumn<int>("countLimit");
+    QTest::addColumn<int>("byteLimit");
+    QTest::addColumn<int>("bodyLimit");
+    QTest::addColumn<int>("seedCount");
+    QTest::addColumn<int>("seedSize");
+    QTest::addColumn<int>("overflowSize");
+    QTest::addColumn<int>("reason");
+    QTest::newRow("small-count") << 1 << 64 << 16 << 1 << 4 << 1
+        << int(QAmqpQueue::BufferedMessageCountLimitExceeded);
+    QTest::newRow("small-bytes") << 64 << 5 << 16 << 1 << 4 << 2
+        << int(QAmqpQueue::BufferedByteLimitExceeded);
+    QTest::newRow("small-body") << 64 << 64 << 4 << 1 << 3 << 5
+        << int(QAmqpQueue::MessageSizeLimitExceeded);
+    QTest::newRow("bounded-profile-count") << 64 << 4194304 << 1048576 << 64 << 4 << 0
+        << int(QAmqpQueue::BufferedMessageCountLimitExceeded);
+    QTest::newRow("bounded-profile-bytes") << 64 << 4194304 << 1048576 << 4 << 1048576 << 1
+        << int(QAmqpQueue::BufferedByteLimitExceeded);
+    QTest::newRow("bounded-profile-body") << 64 << 4194304 << 1048576 << 1 << 1 << 1048577
+        << int(QAmqpQueue::MessageSizeLimitExceeded);
+}
+
+void tst_QAMQPQueue::multiQueueOverflowIsolation()
+{
+    QFETCH(int, countLimit);
+    QFETCH(int, byteLimit);
+    QFETCH(int, bodyLimit);
+    QFETCH(int, seedCount);
+    QFETCH(int, seedSize);
+    QFETCH(int, overflowSize);
+    QFETCH(int, reason);
+    const int streams = 6;
+    QVector<int> received(streams, 0), expected(streams, 0), discarded(streams, 0);
+    QList<QAmqpQueue *> queues;
+    QObject observer;
+    const QString prefix = "isolation-" + QUuid::createUuid().toString(QUuid::WithoutBraces);
+    client->setMaxWriteQueueBytes(4 * 1024 * 1024);
+    QAmqpExchange *exchange = client->createExchange(prefix);
+    QVERIFY(exchange);
+    QSignalSpy exchangeDeclared(exchange, &QAmqpExchange::declared);
+    exchange->declare(QAmqpExchange::Direct, QAmqpExchange::Durable);
+    QTRY_COMPARE(exchangeDeclared.count(), 1);
+    for (int index = 0; index < streams; ++index) {
+        QAmqpQueue *queue = client->createQueue(prefix + QString::number(index));
+        QVERIFY(queue);
+        queues.append(queue);
+        queue->setMaxBufferedMessages(countLimit);
+        queue->setMaxBufferedBytes(byteLimit);
+        queue->setMaxMessageSize(bodyLimit);
+        QObject::connect(queue, &QAmqpQueue::messageReceived, &observer,
+                         [&, index] { ++received[index]; });
+        QObject::connect(queue, &QAmqpQueue::messageDiscarded, &observer,
+                         [&, index, queue](qlonglong tag, QAmqpQueue::OverflowReason actual) {
+            ++discarded[index];
+            QVERIFY(tag > 0);
+            QCOMPARE(int(actual), reason);
+            QCOMPARE(queue->name(), prefix + QString::number(index));
+            QCOMPARE(queue->channelNumber(), exchange->channelNumber() + index + 1);
+            QCOMPARE(queue->discardedMessageCount(actual), quint64(1));
+        });
+        QSignalSpy declared(queue, &QAmqpQueue::declared);
+        queue->declare(QAmqpQueue::Durable);
+        QTRY_COMPARE(declared.count(), 1);
+        QSignalSpy bound(queue, &QAmqpQueue::bound);
+        queue->bind(exchange, queue->name());
+        QTRY_COMPARE(bound.count(), 1);
+        QSignalSpy consuming(queue, &QAmqpQueue::consuming);
+        QVERIFY(queue->consume(QAmqpQueue::coNoAck));
+        QTRY_COMPARE(consuming.count(), 1);
+    }
+    QElapsedTimer elapsed;
+    elapsed.start();
+    const int children = client->children().size();
+    int ticks = 0;
+    QTimer pulse;
+    QObject::connect(&pulse, &QTimer::timeout, &observer, [&] { ++ticks; });
+    pulse.start(5);
+    for (int target = 0; target < streams; ++target) {
+        const int before = ticks;
+        QAmqpQueue *queue = queues[target];
+        const QByteArray seed(seedSize, 's');
+        for (int index = 0; index < seedCount; ++index) {
+            QCOMPARE(exchange->publish(seed, queue->name()), QAmqpExchange::AcceptedForWrite);
+            ++expected[target];
+            QTRY_COMPARE(received[target], expected[target]);
+            QVERIFY(queue->bufferedMessageCount() <= countLimit);
+            QVERIFY(queue->bufferedMessageBytes() <= byteLimit);
+            QVERIFY(client->bufferedWriteBytes() <= client->maxWriteQueueBytes());
+            QTRY_COMPARE(client->bufferedWriteBytes(), qlonglong(0));
+        }
+        QCOMPARE(exchange->publish(QByteArray(overflowSize, 'x'), queue->name()),
+                 QAmqpExchange::AcceptedForWrite);
+        QTRY_COMPARE(discarded[target], 1);
+        for (int index = 0; index < streams; ++index) {
+            if (index == target)
+                continue;
+            QCOMPARE(exchange->publish("u", queues[index]->name()), QAmqpExchange::AcceptedForWrite);
+            ++expected[index];
+            QTRY_COMPARE(received[index], expected[index]);
+            QCOMPARE(queues[index]->dequeue().payload(), QByteArray("u"));
+        }
+        QCOMPARE(queue->bufferedMessageCount(), seedCount);
+        QCOMPARE(queue->bufferedMessageBytes(), qlonglong(seedCount) * seedSize);
+        for (int index = 0; index < seedCount; ++index) {
+            const QAmqpMessage message = queue->dequeue();
+            QCOMPARE(message.payload(), seed);
+            QVERIFY(!message.isRedelivered());
+        }
+        QSignalSpy cancelled(queue, &QAmqpQueue::cancelled);
+        QVERIFY(queue->cancel());
+        QTRY_COMPARE(cancelled.count(), 1);
+        QSignalSpy empty(queue, &QAmqpQueue::empty);
+        queue->get(true);
+        QTRY_COMPARE(empty.count(), 1);
+        QCOMPARE(received[target], expected[target]);
+        QSignalSpy consuming(queue, &QAmqpQueue::consuming);
+        QVERIFY(queue->consume(QAmqpQueue::coNoAck));
+        QTRY_COMPARE(consuming.count(), 1);
+        for (int index = 0; index < streams; ++index) {
+            QAmqpQueue *stream = queues[index];
+            QCOMPARE(exchange->publish("r", stream->name()), QAmqpExchange::AcceptedForWrite);
+            ++expected[index];
+            QTRY_COMPARE(received[index], expected[index]);
+            const QAmqpMessage recovered = stream->dequeue();
+            QCOMPARE(recovered.payload(), QByteArray("r"));
+            QVERIFY(!recovered.isRedelivered());
+            QCOMPARE(stream->bufferedMessageCount(), 0);
+            QCOMPARE(stream->bufferedMessageBytes(), qlonglong(0));
+            QCOMPARE(client->createQueue(stream->name()), stream);
+            QCOMPARE(discarded[index], index <= target ? 1 : 0);
+            for (int value = QAmqpQueue::MessageSizeLimitExceeded;
+                 value <= QAmqpQueue::BufferedByteLimitExceeded; ++value)
+                QCOMPARE(stream->discardedMessageCount(static_cast<QAmqpQueue::OverflowReason>(value)),
+                         quint64(index <= target && value == reason ? 1 : 0));
+        }
+        QCOMPARE(client->findChildren<QAmqpQueue *>().size(), streams);
+        QCOMPARE(client->createExchange(prefix), exchange);
+        QCOMPARE(client->children().size(), children);
+        QVERIFY(ticks > before);
+        QTRY_COMPARE(client->bufferedWriteBytes(), qlonglong(0));
+    }
+    QCOMPARE(client->writeQueueOverflowCount(), quint64(0));
+    QCOMPARE(client->writeQueueDiscardCount(), quint64(0));
+    for (QAmqpQueue *queue : queues) {
+        QSignalSpy removed(queue, &QAmqpQueue::removed);
+        queue->remove(QAmqpQueue::roForce);
+        QTRY_COMPARE(removed.count(), 1);
+    }
+    QSignalSpy removed(exchange, &QAmqpExchange::removed);
+    exchange->remove(QAmqpExchange::roForce);
+    QTRY_COMPARE(removed.count(), 1);
+    QTRY_COMPARE(client->bufferedWriteBytes(), qlonglong(0));
+    qInfo() << "Six-queue overflow isolation PASS: streams" << streams << "reason" << reason
+            << "deliveries" << streams * (seedCount + 2 * streams - 1)
+            << "payload-bytes" << qint64(streams) * (qint64(seedCount) * seedSize + 2 * streams - 1)
+            << "discards" << streams << "attempts" << client->reconnectAttemptCount()
+            << "elapsed-ms" << elapsed.elapsed()
+            << "final-buffered-bytes" << client->bufferedWriteBytes() << "ticks" << ticks;
 }
 
 void tst_QAMQPQueue::publishAdmissionIsNotBrokerConfirmation()

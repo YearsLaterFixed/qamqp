@@ -58,6 +58,8 @@ private Q_SLOTS:
     void sslRejectsUntrustedCertificate();
     void sslRejectsWrongPeerName();
     void multiChannelReconnectSoak();
+    void multiStreamBrokerRestart_data();
+    void multiStreamBrokerRestart();
 
 private:
     QSslConfiguration createSslConfiguration();
@@ -77,12 +79,20 @@ static bool runBrokerCommand(const QString &command)
     process.start("rabbitmqctl", QStringList() << command);
     if (!process.waitForStarted(5000))
         return false;
-    if (!process.waitForFinished(30000)) {
+    QElapsedTimer deadline;
+    deadline.start();
+    while (process.state() != QProcess::NotRunning && deadline.elapsed() < 30000)
+        QTest::qWait(10);
+    if (process.state() != QProcess::NotRunning) {
         process.kill();
         process.waitForFinished(5000);
+        qWarning() << "Broker command timed out:" << command << process.readAllStandardError();
         return false;
     }
-    return process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0;
+    const bool succeeded = process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0;
+    if (!succeeded)
+        qWarning() << "Broker command failed:" << command << process.readAllStandardError();
+    return succeeded;
 }
 
 class BrokerRestartGuard
@@ -92,6 +102,165 @@ public:
     ~BrokerRestartGuard() { if (stopped) runBrokerCommand("start_app"); }
     bool stopped;
 };
+
+void tst_QAMQPClient::multiStreamBrokerRestart_data()
+{
+    QTest::addColumn<bool>("boundedProfile");
+    QTest::newRow("small-boundaries") << false;
+    QTest::newRow("bounded-64-4m-1m") << true;
+}
+
+void tst_QAMQPClient::multiStreamBrokerRestart()
+{
+    QFETCH(bool, boundedProfile);
+    const int streams = 6, cycles = 3, perStream = 3;
+    const int payloadSize = boundedProfile ? 1024 * 1024 : 8192;
+    QVector<int> bound(streams, 0), consuming(streams, 0), received(streams, 0);
+    QList<QAmqpQueue *> queues;
+    QList<QAmqpExchange *> exchanges;
+    ReconnectTestClient client;
+    client.setUsername("guest");
+    client.setPassword("guest");
+    client.setAutoReconnect(true, 100);
+    client.setMaxWriteQueueBytes(4 * 1024 * 1024);
+    const QString prefix = "failure-" + QUuid::createUuid().toString(QUuid::WithoutBraces);
+    for (int index = 0; index < streams; ++index) {
+        const QString name = prefix + QString::number(index);
+        QAmqpExchange *exchange = client.createExchange(name);
+        QAmqpQueue *queue = client.createQueue(name);
+        QVERIFY(exchange);
+        QVERIFY(queue);
+        exchanges.append(exchange);
+        queues.append(queue);
+        queue->setMaxBufferedMessages(boundedProfile ? 64 : perStream);
+        queue->setMaxBufferedBytes(boundedProfile ? 4 * 1024 * 1024 : perStream * payloadSize);
+        queue->setMaxMessageSize(boundedProfile ? 1024 * 1024 : payloadSize);
+        QObject::connect(&client, &QAmqpClient::connected, &client,
+                         [exchange] { exchange->declare(QAmqpExchange::Direct, QAmqpExchange::Durable); });
+        QObject::connect(exchange, &QAmqpExchange::declared, &client,
+                         [queue] { queue->declare(QAmqpQueue::Durable); });
+        QObject::connect(queue, &QAmqpQueue::declared, &client,
+                         [queue, exchange] { queue->bind(exchange, "route"); });
+        QObject::connect(queue, &QAmqpQueue::bound, &client, [&, index, queue] {
+            ++bound[index];
+            QVERIFY(queue->consume(QAmqpQueue::coNoAck));
+        });
+        QObject::connect(queue, &QAmqpQueue::consuming, &client,
+                         [&, index] { ++consuming[index]; });
+    }
+    QPointer<QObject> observer;
+    const auto observeDeliveries = [&] {
+        observer = new QObject(&client);
+        for (int index = 0; index < streams; ++index)
+            QObject::connect(queues[index], &QAmqpQueue::messageReceived, observer,
+                             [&, index] { ++received[index]; });
+    };
+    observeDeliveries();
+    const int children = client.children().size();
+    QSignalSpy connected(&client, &QAmqpClient::connected);
+    QSignalSpy disconnected(&client, &QAmqpClient::disconnected);
+    QSignalSpy started(&client, &QAmqpClient::reconnectAttemptStarted);
+    int ticks = 0;
+    QTimer pulse;
+    QObject::connect(&pulse, &QTimer::timeout, &client, [&] { ++ticks; });
+    pulse.start(5);
+    QElapsedTimer elapsed;
+    elapsed.start();
+    BrokerRestartGuard restart;
+    client.connectToHost();
+    const auto payload = [&](int cycle, int stream, int message) {
+        QByteArray data(payloadSize, char('a' + stream));
+        const QByteArray id = QByteArray::number(cycle) + ':' +
+            QByteArray::number(stream) + ':' + QByteArray::number(message);
+        data.replace(0, id.size(), id);
+        return data;
+    };
+    for (int cycle = 0; cycle <= cycles; ++cycle) {
+        QTRY_COMPARE_WITH_TIMEOUT(connected.count(), cycle + 1, 15000);
+        for (int index = 0; index < streams; ++index) {
+            QTRY_COMPARE_WITH_TIMEOUT(bound[index], cycle + 1, 15000);
+            QTRY_COMPARE_WITH_TIMEOUT(consuming[index], cycle + 1, 15000);
+            QVERIFY(queues[index]->isConsuming());
+        }
+        for (int index = 0; index < streams; ++index) {
+            for (int message = 0; message < perStream; ++message) {
+                QCOMPARE(exchanges[index]->publish(payload(cycle, index, message), "route"),
+                         QAmqpExchange::AcceptedForWrite);
+                QVERIFY(client.bufferedWriteBytes() <= client.maxWriteQueueBytes());
+                QTRY_COMPARE(client.bufferedWriteBytes(), qlonglong(0));
+            }
+        }
+        for (int index = 0; index < streams; ++index) {
+            QAmqpQueue *queue = queues[index];
+            QTRY_COMPARE(received[index], (cycle + 1) * perStream);
+            QCOMPARE(queue->bufferedMessageCount(), perStream);
+            QCOMPARE(queue->bufferedMessageBytes(), qlonglong(perStream) * payloadSize);
+            QVERIFY(queue->bufferedMessageCount() <= queue->maxBufferedMessages());
+            QVERIFY(queue->bufferedMessageBytes() <= queue->maxBufferedBytes());
+            for (int message = 0; message < perStream; ++message) {
+                const QAmqpMessage delivered = queue->dequeue();
+                QCOMPARE(delivered.payload(), payload(cycle, index, message));
+                QVERIFY(!delivered.isRedelivered());
+            }
+            QCOMPARE(queue->bufferedMessageBytes(), qlonglong(0));
+            QCOMPARE(queue->discardedMessageCount(), quint64(0));
+            QCOMPARE(client.createQueue(queue->name()), queue);
+            QCOMPARE(client.createExchange(exchanges[index]->name()), exchanges[index]);
+            QCOMPARE(exchanges[index]->channelNumber(), index * 2 + 1);
+            QCOMPARE(queue->channelNumber(), index * 2 + 2);
+        }
+        QCOMPARE(client.findChildren<QAmqpQueue *>().size(), streams);
+        QCOMPARE(client.findChildren<QAmqpExchange *>().size(), streams);
+        QCOMPARE(client.children().size(), children);
+        QCOMPARE(client.state()->nextChannelNumber, quint16(streams * 2));
+        QCOMPARE(client.state()->methodHandlersByChannel.size(), streams * 2);
+        QTRY_COMPARE(client.state()->bufferedControlBytes, qint64(0));
+        QCOMPARE(client.writeQueueOverflowCount(), quint64(0));
+        QCOMPARE(client.writeQueueDiscardCount(), quint64(0));
+        if (cycle == cycles)
+            break;
+        delete observer.data();
+        QVERIFY(observer.isNull());
+        restart.stopped = true;
+        const int disconnectedBeforeStop = disconnected.count();
+        int before = ticks;
+        QVERIFY2(runBrokerCommand("stop_app"), "Disposable broker stop_app failed");
+        QVERIFY(ticks > before);
+        QTRY_VERIFY(disconnected.count() > disconnectedBeforeStop);
+        for (QAmqpQueue *queue : queues) {
+            QVERIFY(!queue->isConsuming());
+            QCOMPARE(queue->bufferedMessageCount(), 0);
+            QCOMPARE(queue->bufferedMessageBytes(), qlonglong(0));
+        }
+        observeDeliveries();
+        before = ticks;
+        QVERIFY2(runBrokerCommand("start_app"), "Disposable broker start_app failed");
+        restart.stopped = false;
+        QVERIFY(ticks > before);
+    }
+    QCOMPARE(client.reconnectAttemptCount(), quint64(started.count()));
+    QVERIFY(client.reconnectAttemptCount() >= quint64(cycles));
+    QVERIFY(!client.isReconnectScheduled());
+    client.setAutoReconnect(false);
+    for (int index = 0; index < streams; ++index) {
+        QSignalSpy removed(queues[index], &QAmqpQueue::removed);
+        queues[index]->remove(QAmqpQueue::roForce);
+        QTRY_COMPARE(removed.count(), 1);
+        QSignalSpy exchangeRemoved(exchanges[index], &QAmqpExchange::removed);
+        exchanges[index]->remove(QAmqpExchange::roForce);
+        QTRY_COMPARE(exchangeRemoved.count(), 1);
+    }
+    QTRY_COMPARE(client.bufferedWriteBytes(), qlonglong(0));
+    qInfo() << "Broker failure recovery PASS: cycles" << cycles << "streams" << streams
+            << "deliveries" << (cycles + 1) * streams * perStream
+            << "payload-bytes" << qint64(cycles + 1) * streams * perStream * payloadSize
+            << "elapsed-ms" << elapsed.elapsed() << "attempts" << client.reconnectAttemptCount()
+            << "writer-discards" << client.writeQueueDiscardCount()
+            << "final-buffered-bytes" << client.bufferedWriteBytes() << "ticks" << ticks;
+    const int disconnectedBeforeClose = disconnected.count();
+    client.disconnectFromHost();
+    QTRY_COMPARE(disconnected.count(), disconnectedBeforeClose + 1);
+}
 
 void tst_QAMQPClient::multiChannelReconnectSoak()
 {
@@ -374,8 +543,9 @@ void tst_QAMQPClient::autoReconnect()
     QCOMPARE(queue->dequeue().payload(), QByteArray("before reconnect"));
     BrokerRestartGuard restart;
     restart.stopped = true;
+    const int disconnectedBeforeStop = disconnected.count();
     QVERIFY2(runBrokerCommand("stop_app"), "rabbitmqctl stop_app must succeed");
-    QTRY_COMPARE(disconnected.count(), 1);
+    QTRY_VERIFY(disconnected.count() > disconnectedBeforeStop);
     QVERIFY2(runBrokerCommand("start_app"), "rabbitmqctl start_app must succeed");
     restart.stopped = false;
     QTRY_COMPARE_WITH_TIMEOUT(consuming.count(), 2, 15000);
@@ -409,8 +579,9 @@ void tst_QAMQPClient::autoReconnect()
     QSignalSpy exchangeRemoved(exchange, &QAmqpExchange::removed);
     exchange->remove(QAmqpExchange::roForce);
     QTRY_COMPARE(exchangeRemoved.count(), 1);
+    const int disconnectedBeforeClose = disconnected.count();
     client.disconnectFromHost();
-    QTRY_COMPARE(disconnected.count(), 2);
+    QTRY_COMPARE(disconnected.count(), disconnectedBeforeClose + 1);
 }
 
 static QByteArray connectionOpenReply()

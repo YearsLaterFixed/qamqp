@@ -125,6 +125,13 @@ for message in results.iter("Message"):
         sys.exit("Unexpected QtTest message: " + ET.tostring(message, encoding="unicode"))
 if not list(results.iter("Incident")):
     sys.exit("No test incidents recorded")
+seen = set()
+for test in results.findall("TestFunction"):
+    for incident in test.findall("Incident"):
+        key = (test.attrib["name"], incident.findtext("DataTag", default=""))
+        if key in seen:
+            sys.exit("Duplicate test/data row: " + repr(key))
+        seen.add(key)
 PY
 }
 
@@ -142,10 +149,10 @@ for suite in qamqpparser qamqpflow qamqpclient qamqpchannel qamqpqueue qamqpexch
   "$build/tst_$suite" -functions > "$evidence/$suite-functions.txt"
   case "$suite" in
     qamqpclient)
-      required='autoReconnect autoReconnectTimeout sslConnect sslRejectsUntrustedCertificate sslRejectsWrongPeerName multiChannelReconnectSoak' ;;
+      required='autoReconnect autoReconnectTimeout sslConnect sslRejectsUntrustedCertificate sslRejectsWrongPeerName multiChannelReconnectSoak multiStreamBrokerRestart' ;;
     qamqpflow)
-      required='silentPeerExpiresNegotiatedHeartbeat heartbeatTimeoutReconnectsOnce sustainedPublishPressure writeQueueDiscardOnDisconnect' ;;
-    qamqpqueue) required='receiveOverflowRecovery publishAdmissionIsNotBrokerConfirmation' ;;
+      required='silentPeerExpiresNegotiatedHeartbeat heartbeatTimeoutReconnectsOnce sustainedPublishPressure writeQueueDiscardOnDisconnect sixStreamControlledRecovery' ;;
+    qamqpqueue) required='receiveOverflowRecovery publishAdmissionIsNotBrokerConfirmation multiQueueOverflowIsolation' ;;
     *) required='' ;;
   esac
   for function in $required; do
@@ -167,6 +174,33 @@ printf 'multiChannelReconnectSoak()\n' > "$evidence/soak-functions.txt"
 )
 validate_results "$evidence/soak-functions.txt" "$evidence/reconnect-soak.xml"
 cat "$evidence/reconnect-soak.txt"
+
+python3 - "$evidence" <<'PY'
+import pathlib
+import re
+import sys
+
+evidence = pathlib.Path(sys.argv[1])
+scenarios = [
+    ("qamqpclient", "Broker failure recovery PASS:", "broker-failure-summary.txt", 2, 3),
+    ("qamqpqueue", "Six-queue overflow isolation PASS:", "overflow-isolation-summary.txt", 6, None),
+    ("qamqpflow", "Controlled six-stream recovery PASS:", "controlled-recovery-summary.txt", 2, 3),
+]
+for suite, marker, filename, count, cycles in scenarios:
+    lines = [line for line in (evidence / (suite + ".txt")).read_text().splitlines() if marker in line]
+    if len(lines) != count:
+        sys.exit("Missing resilience scenario rows: " + marker)
+    for line in lines:
+        fields = dict(re.findall(r"([a-z][a-z-]*) (\d+)", line.split(marker, 1)[1]))
+        if fields.get("streams") != "6" or fields.get("final-buffered-bytes") != "0":
+            sys.exit("Invalid stream/buffer summary: " + line)
+        if cycles is not None and int(fields.get("cycles", "0")) < cycles:
+            sys.exit("Insufficient failure cycles: " + line)
+        for field in ("deliveries", "payload-bytes", "elapsed-ms", "ticks"):
+            if int(fields.get(field, "0")) <= 0:
+                sys.exit("Missing traffic/progress metric: " + line)
+    (evidence / filename).write_text("\n".join(lines) + "\n")
+PY
 
 export LD_LIBRARY_PATH="$qt_library_path"
 bash "$source_dir/tests/files/ci/check-release.sh" \

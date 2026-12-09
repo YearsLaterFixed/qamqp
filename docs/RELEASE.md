@@ -22,8 +22,16 @@ qmake and linked OpenSSL support. The build verifies `/etc/os-release`,
 checksum mismatch or different distro is a failure, not a fallback target.
 The pinned RabbitMQ 3.13 image is also selected by its amd64 manifest digest.
 
+The official Qt 5.15.2 binary SDK needs OpenSSL 1.1; Ubuntu 22.04's OpenSSL 3
+alone does not satisfy its TLS ABI. The legacy validation job installs only
+`libssl1.1=1.1.1f-1ubuntu2.24` from Ubuntu's signed `focal-updates` repository,
+using a job-local source list without changing the runner's configured sources.
+Its exact installed version and Qt TLS build/runtime versions are recorded.
+This isolated legacy-test dependency is not a production deployment recommendation.
+
 Provisioning requires access to Docker Hub, the Debian snapshot archive and
-the public Qt source mirror. No commercial SDK credentials are required.
+the public Qt source mirror (plus Ubuntu's archive for the legacy TLS runtime).
+No commercial SDK credentials are required.
 Qt is built with its open-source license acceptance; its licenses and any
 redistribution obligations still apply if distributing this SDK image.
 Only generic source archives and validation logs are uploaded, not the SDK
@@ -61,8 +69,10 @@ Qt source checksum and configure summary; and the full `dpkg-query` package,
 version and architecture inventory after provisioning. XML/text results,
 function-discovery lists, build/package/sanitizer logs, soak results, the tested
 source archive and SHA-256 checksums are uploaded even when a test fails.
-Missing test functions, skipped tests and unexpected expected-failure results
-fail full validation. Do not substitute logs from an earlier commit.
+Missing test functions, duplicate function/data rows, skipped tests and
+unexpected expected-failure results fail full validation. Separate broker-failure,
+overflow-isolation and controlled-recovery summaries retain the scenario metrics
+alongside the complete XML/text logs. Do not substitute logs from an earlier commit.
 
 Maintainers must require both `Full release validation` matrix checks
 (Qt 5.15.2 / ubuntu-22.04 and Qt 6.12.1 / debian-13.8-amd64) in branch
@@ -95,6 +105,28 @@ developer checkout. Version 1.0.0 is declared independently of Git tags.
   cycles. Record elapsed time, cycle count, traffic and final buffer/object
   counters. Queued payload, write and control accounting must return to baseline;
   retained channel objects and channel numbers must not grow per cycle.
+- Separately run `multiStreamBrokerRestart`: each profile performs three actual
+  disposable-broker `stop_app` / `start_app` cycles with six durable no-ack
+  queues. Wait for all six bindings and consumers before publishing, and verify
+  delivery to every stream after each restart. Replace delivery observers between
+  failures and reject duplicate callbacks or growth in retained objects/channels.
+  This is not the graceful 100-cycle soak.
+- Run `multiQueueOverflowIsolation` with independent small count, byte and body
+  boundaries, plus the generic bounded profile: **64 messages, 4 MiB payload per
+  queue, 1 MiB per message, 4 MiB client write budget**. Rotate the overflowing
+  stream across six durable no-ack queues while the other five keep receiving.
+  Verify the emitting queue, delivery tag, exact reason/counters, absence of
+  no-ack redelivery, and resumed delivery to every stream.
+- Run `sixStreamControlledRecovery` for three stopped-control-writer failures
+  and three partial-writer/receive-heartbeat expiries with six consuming queues.
+  The controlled peer deliberately rejects one binding after transport recovery;
+  that stream is not ready until its channel is reopened and binding/consumption
+  succeeds. Check partial incoming body/frame cleanup without an overflow count,
+  exact abandoned writer bytes, automatic retry counts and stable identities.
+  These deterministic socket cases do not replace real broker-failure evidence.
+- For each scenario retain cycles or rotated streams, delivered messages/payload
+  bytes, elapsed time, discard/reconnect counters and final buffers. Verify bounded
+  accounting, event-loop timer progress and return to quiescent baselines.
 
 These are reproducible regression/soak gates, not a claim that allocator RSS must
 be perfectly flat or that every deployed broker/platform is certified.
