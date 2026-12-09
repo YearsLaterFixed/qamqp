@@ -13,6 +13,8 @@
 #include "qamqpclient.h"
 #include "qamqpclient_p.h"
 #include "qamqpexchange_p.h"
+#include "qamqpqueue.h"
+#include "qamqpqueue_p.h"
 
 class TestChannel : public QAmqpChannel
 {
@@ -81,6 +83,8 @@ private Q_SLOTS:
     void writerDiagnosticCounters();
     void writerDiagnosticSaturation();
     void flowStateResetOnReconnect();
+    void sixStreamControlledRecovery_data();
+    void sixStreamControlledRecovery();
 };
 
 void tst_QAMQPFlow::serverInitiatedFlow()
@@ -351,7 +355,8 @@ public:
     QAmqpClientPrivate *state() { return d_func(); }
 };
 
-static QTcpSocket *connectControlWriter(ControlTestClient &client, QTcpServer &server)
+static QTcpSocket *connectControlWriter(ControlTestClient &client, QTcpServer &server,
+                                       bool protocol = false)
 {
     if (!server.isListening() && !server.listen(QHostAddress::LocalHost, 0))
         return nullptr;
@@ -362,6 +367,18 @@ static QTcpSocket *connectControlWriter(ControlTestClient &client, QTcpServer &s
                      [writer](qint64 bytes) { writer->_q_bytesWritten(bytes); });
     QObject::connect(writer->socket, &QAbstractSocket::disconnected, &client,
                      [writer] { writer->_q_socketDisconnected(); });
+    if (protocol) {
+        QObject::connect(writer->socket, &QAbstractSocket::connected, &client,
+                         [writer] { writer->_q_socketConnected(); });
+        QObject::connect(writer->socket, &QIODevice::readyRead, &client,
+                         [writer] { writer->_q_readyRead(); });
+#if QT_VERSION >= 0x060000
+        QObject::connect(writer->socket, &QAbstractSocket::errorOccurred, &client,
+#else
+        QObject::connect(writer->socket, QOverload<QAbstractSocket::SocketError>::of(&QAbstractSocket::error), &client,
+#endif
+                         [writer](QAbstractSocket::SocketError error) { writer->_q_socketError(error); });
+    }
     writer->socket->connectToHost(QHostAddress::LocalHost, server.serverPort());
     if (!writer->socket->waitForConnected(1000))
         return nullptr;
@@ -739,6 +756,302 @@ static QAmqpMethodFrame heartbeatTune(quint16 seconds)
     stream << quint16(16) << quint32(4096) << seconds;
     tune.setArguments(arguments);
     return tune;
+}
+
+class SixStreamPeer : public QObject
+{
+public:
+    SixStreamPeer(ControlTestClient &client, const QList<QAmqpQueue *> &queues)
+        : client(client), queues(queues), sessions(0), rejectedBinding(false) {}
+
+    void accept(QTcpSocket *socket)
+    {
+        peer = socket;
+        ++sessions;
+        static_cast<PartialWriteSocket *>(client.state()->socket)->maximumWriteSize = 4093;
+        client.state()->flushPendingWrites();
+        QSharedPointer<QByteArray> input(new QByteArray);
+        QSharedPointer<bool> headerRead(new bool(false));
+        QObject::connect(socket, &QIODevice::readyRead, this,
+                         [=] { receive(socket, *input, *headerRead); });
+        QObject::connect(socket, &QAbstractSocket::disconnected, socket, &QObject::deleteLater);
+        receive(socket, *input, *headerRead);
+    }
+
+    QByteArray delivery(int index, qulonglong tag, const QByteArray &payload, int declaredSize = -1)
+    {
+        QAmqpQueue *queue = queues[index];
+        QAmqpMethodFrame delivered(QAmqpFrame::Basic, QAmqpQueuePrivate::bmDeliver);
+        delivered.setChannel(queue->channelNumber());
+        QByteArray arguments;
+        QDataStream stream(&arguments, QIODevice::WriteOnly);
+        QAmqpFrame::writeAmqpField(stream, QAmqpMetaType::ShortString, consumers.value(index));
+        stream << tag << quint8(0);
+        QAmqpFrame::writeAmqpField(stream, QAmqpMetaType::ShortString, "controlled");
+        QAmqpFrame::writeAmqpField(stream, QAmqpMetaType::ShortString, "route");
+        delivered.setArguments(arguments);
+        QAmqpContentFrame content(QAmqpFrame::Basic);
+        content.setChannel(queue->channelNumber());
+        content.setBodySize(declaredSize < 0 ? payload.size() : declaredSize);
+        QByteArray wire = encodeFrame(delivered) + encodeFrame(content);
+        for (int offset = 0; offset < payload.size(); offset += 2048) {
+            QAmqpContentBodyFrame body;
+            body.setChannel(queue->channelNumber());
+            body.setBody(payload.mid(offset, 2048));
+            wire += encodeFrame(body);
+        }
+        return wire;
+    }
+
+    QTcpServer server;
+    QPointer<QTcpSocket> peer;
+    ControlTestClient &client;
+    QList<QAmqpQueue *> queues;
+    QHash<int, QString> consumers;
+    int sessions;
+    bool rejectedBinding;
+
+private:
+    void receive(QTcpSocket *socket, QByteArray &input, bool &headerRead)
+    {
+        input += socket->readAll();
+        if (!headerRead) {
+            if (input.size() < 8)
+                return;
+            QCOMPARE(input.left(8), QByteArray("AMQP\0\0\x09\x01", 8));
+            input.remove(0, 8);
+            headerRead = true;
+            socket->write(encodeFrame(heartbeatTune(1)));
+        }
+        while (input.size() >= QAmqpFrame::HEADER_SIZE) {
+            QDataStream header(input.left(QAmqpFrame::HEADER_SIZE));
+            quint8 type = 0;
+            quint16 channel = 0;
+            quint32 size = 0;
+            header >> type >> channel >> size;
+            QVERIFY(size <= 4096);
+            if (input.size() < qint64(size) + 8)
+                return;
+            const QByteArray wire = input.left(int(size) + 8);
+            input.remove(0, wire.size());
+            QCOMPARE(quint8(wire.at(wire.size() - 1)), quint8(QAmqpFrame::FRAME_END));
+            if (type != QAmqpFrame::Method)
+                continue;
+            QAmqpMethodFrame request;
+            QDataStream decoder(wire);
+            decoder >> request;
+            QCOMPARE(decoder.status(), QDataStream::Ok);
+            int index = -1;
+            for (int stream = 0; stream < queues.size(); ++stream) {
+                if (queues[stream]->channelNumber() == channel)
+                    index = stream;
+            }
+            QAmqpMethodFrame reply(request.methodClass(), request.id() + 1);
+            reply.setChannel(channel);
+            if (request.methodClass() == QAmqpFrame::Connection &&
+                request.id() == QAmqpClientPrivate::miOpen) {
+                reply.setArguments(QByteArray(1, char(0)));
+            } else if (request.methodClass() == QAmqpFrame::Channel &&
+                       request.id() == QAmqpChannelPrivate::miOpen) {
+                reply.setArguments(QByteArray(4, char(0)));
+            } else if (request.methodClass() == QAmqpFrame::Exchange &&
+                       request.id() == QAmqpExchangePrivate::miDeclare) {
+            } else if (index >= 0 && request.methodClass() == QAmqpFrame::Queue &&
+                       request.id() == QAmqpQueuePrivate::miDeclare) {
+                QByteArray arguments;
+                QDataStream stream(&arguments, QIODevice::WriteOnly);
+                QAmqpFrame::writeAmqpField(stream, QAmqpMetaType::ShortString, queues[index]->name());
+                stream << quint32(0) << quint32(0);
+                reply.setArguments(arguments);
+            } else if (index >= 0 && request.methodClass() == QAmqpFrame::Queue &&
+                       request.id() == QAmqpQueuePrivate::miBind) {
+                if (sessions == 2 && index == 5 && !rejectedBinding) {
+                    rejectedBinding = true;
+                    reply = QAmqpMethodFrame(QAmqpFrame::Channel, QAmqpChannelPrivate::miClose);
+                    reply.setChannel(channel);
+                    QByteArray arguments;
+                    QDataStream stream(&arguments, QIODevice::WriteOnly);
+                    stream << quint16(404);
+                    QAmqpFrame::writeAmqpField(stream, QAmqpMetaType::ShortString, "test binding unavailable");
+                    stream << quint16(QAmqpFrame::Queue) << quint16(QAmqpQueuePrivate::miBind);
+                    reply.setArguments(arguments);
+                }
+            } else if (index >= 0 && request.methodClass() == QAmqpFrame::Basic &&
+                       request.id() == QAmqpQueuePrivate::bmConsume) {
+                consumers[index] = QString("consumer-%1-%2").arg(sessions).arg(index);
+                QByteArray arguments;
+                QDataStream stream(&arguments, QIODevice::WriteOnly);
+                QAmqpFrame::writeAmqpField(stream, QAmqpMetaType::ShortString, consumers[index]);
+                reply.setArguments(arguments);
+            } else {
+                continue;
+            }
+            socket->write(encodeFrame(reply));
+        }
+    }
+};
+
+void tst_QAMQPFlow::sixStreamControlledRecovery_data()
+{
+    QTest::addColumn<bool>("heartbeatFailure");
+    QTest::newRow("stopped-control-writer") << false;
+    QTest::newRow("partial-writer-heartbeat-expiry") << true;
+}
+
+void tst_QAMQPFlow::sixStreamControlledRecovery()
+{
+    QFETCH(bool, heartbeatFailure);
+    int argc = 0;
+    char *argv[] = {nullptr};
+    QCoreApplication app(argc, argv);
+    const int streams = 6, cycles = 3;
+    QVector<int> ready(streams, 0), received(streams, 0);
+    QList<QAmqpQueue *> queues;
+    ControlTestClient client;
+    client.setMaxWriteQueueBytes(4 * 1024 * 1024);
+    client.setAutoReconnect(true, 50);
+    QAmqpExchange *exchange = client.createExchange("controlled");
+    QVERIFY(exchange);
+    for (int index = 0; index < streams; ++index) {
+        QAmqpQueue *queue = client.createQueue(QString("controlled-%1").arg(index));
+        QVERIFY(queue);
+        queues.append(queue);
+        queue->setMaxBufferedMessages(64);
+        queue->setMaxBufferedBytes(4 * 1024 * 1024);
+        queue->setMaxMessageSize(1024 * 1024);
+    }
+    SixStreamPeer fixture(client, queues);
+    QVERIFY(fixture.server.listen(QHostAddress::LocalHost, 0));
+    client.setHost("127.0.0.1");
+    client.setPort(fixture.server.serverPort());
+    QObject::connect(&client, &QAmqpClient::connected, &client,
+                     [exchange] { exchange->declare(QAmqpExchange::Direct, QAmqpExchange::Durable); });
+    for (int index = 0; index < streams; ++index) {
+        QAmqpQueue *queue = queues[index];
+        QObject::connect(exchange, &QAmqpExchange::declared, &client,
+                         [queue] { queue->declare(QAmqpQueue::Durable); });
+        QObject::connect(queue, &QAmqpQueue::declared, &client,
+                         [queue, exchange] { queue->bind(exchange, "route"); });
+        QObject::connect(queue, &QAmqpQueue::bound, &client,
+                         [queue] { QVERIFY(queue->consume(QAmqpQueue::coNoAck)); });
+        QObject::connect(queue, &QAmqpQueue::consuming, &client,
+                         [&, index] { ready[index] = fixture.sessions; });
+        QObject::connect(queue, &QAmqpQueue::messageReceived, &client,
+                         [&, index] { ++received[index]; });
+    }
+    QSignalSpy connected(&client, &QAmqpClient::connected);
+    QSignalSpy disconnected(&client, &QAmqpClient::disconnected);
+    QSignalSpy errors(&client, SIGNAL(error(QAMQP::Error)));
+    QSignalSpy bindingErrors(queues[5], SIGNAL(error(QAMQP::Error)));
+    QSignalSpy discarded(&client, &QAmqpClient::writeQueueDiscarded);
+    int ticks = 0;
+    QTimer pulse;
+    QObject::connect(&pulse, &QTimer::timeout, &client, [&] { ++ticks; });
+    pulse.start(5);
+    QObject::connect(&client, &QAmqpClient::disconnected, &client, [&] {
+        for (QAmqpQueue *queue : queues) {
+            QCOMPARE(queue->bufferedMessageCount(), 0);
+            QCOMPARE(queue->bufferedMessageBytes(), qlonglong(0));
+            QCOMPARE(queue->discardedMessageCount(), quint64(0));
+            auto *state = dynamic_cast<QAmqpQueuePrivate *>(
+                client.state()->methodHandlersByChannel.value(queue->channelNumber()).first());
+            QVERIFY(state);
+            QVERIFY(!state->currentMessage.isValid());
+        }
+        QVERIFY(client.state()->buffer.isEmpty());
+    });
+    QTcpSocket *peer = connectControlWriter(client, fixture.server, true);
+    QVERIFY(peer);
+    fixture.accept(peer);
+    QObject::connect(&fixture.server, &QTcpServer::newConnection, &fixture,
+                     [&] { fixture.accept(fixture.server.nextPendingConnection()); });
+    const int children = client.children().size();
+    QElapsedTimer elapsed;
+    elapsed.start();
+    quint64 abandonedTotal = 0;
+    for (int cycle = 0; cycle <= cycles; ++cycle) {
+        QTRY_COMPARE(connected.count(), cycle + 1);
+        if (cycle == 1) {
+            QTRY_COMPARE(bindingErrors.count(), 1);
+            for (int index = 0; index < 5; ++index)
+                QTRY_COMPARE(ready[index], fixture.sessions);
+            QVERIFY(client.isConnected());
+            QCOMPARE(ready[5], 1);
+            QVERIFY(!queues[5]->isConsuming());
+            QCOMPARE(received[5], 1);
+            queues[5]->reopen();
+            queues[5]->declare(QAmqpQueue::Durable);
+        }
+        for (int index = 0; index < streams; ++index) {
+            QTRY_COMPARE(ready[index], fixture.sessions);
+            QVERIFY(queues[index]->isConsuming());
+        }
+        for (int index = 0; index < streams; ++index)
+            fixture.peer->write(fixture.delivery(index, 1, QByteArray(8192, char('a' + index))));
+        for (int index = 0; index < streams; ++index) {
+            QTRY_COMPARE(received[index], cycle + 1);
+            QCOMPARE(queues[index]->bufferedMessageCount(), 1);
+            QCOMPARE(queues[index]->bufferedMessageBytes(), qlonglong(8192));
+            QCOMPARE(queues[index]->dequeue().payload(), QByteArray(8192, char('a' + index)));
+            QCOMPARE(queues[index]->bufferedMessageCount(), 0);
+            QCOMPARE(queues[index]->bufferedMessageBytes(), qlonglong(0));
+            QCOMPARE(client.createQueue(queues[index]->name()), queues[index]);
+            QCOMPARE(queues[index]->channelNumber(), index + 2);
+        }
+        QTRY_COMPARE(client.bufferedWriteBytes(), qlonglong(0));
+        QTRY_COMPARE(client.state()->bufferedControlBytes, qint64(0));
+        QCOMPARE(client.children().size(), children);
+        QCOMPARE(client.state()->nextChannelNumber, quint16(7));
+        QCOMPARE(client.findChildren<QAmqpQueue *>().size(), streams);
+        QCOMPARE(client.findChildren<QAmqpExchange *>().size(), 1);
+        if (cycle == cycles)
+            break;
+        const int partial = cycle % streams;
+        fixture.peer->write(fixture.delivery(partial, 2, QByteArray(2048, 'x'), 8192));
+        if (heartbeatFailure) {
+            QAmqpContentBodyFrame body;
+            body.setChannel(queues[partial]->channelNumber());
+            body.setBody(QByteArray(2048, 'y'));
+            fixture.peer->write(encodeFrame(body).left(100));
+        }
+        QTRY_COMPARE(queues[partial]->bufferedMessageBytes(), qlonglong(2048));
+        QCOMPARE(queues[partial]->bufferedMessageCount(), 1);
+        auto *socket = static_cast<PartialWriteSocket *>(client.state()->socket);
+        socket->maximumWriteSize = heartbeatFailure ? 127 : 0;
+        QCOMPARE(exchange->publish(QByteArray(128 * 1024, 'p'), "route"),
+                 QAmqpExchange::AcceptedForWrite);
+        socket->maximumWriteSize = 0;
+        QTRY_VERIFY(client.state()->inFlightWrites.isEmpty());
+        QVERIFY(client.bufferedWriteBytes() > 0);
+        QVERIFY(client.bufferedWriteBytes() <= client.maxWriteQueueBytes());
+        abandonedTotal += quint64(client.state()->socketPendingBytes);
+        const int before = ticks;
+        if (!heartbeatFailure) {
+            QAmqpHeartbeatFrame heartbeat;
+            QVERIFY(client.state()->sendFrame(heartbeat));
+            client.state()->controlWriteTimer->start(20);
+        }
+        QTRY_COMPARE(disconnected.count(), cycle + 1);
+        QVERIFY(ticks > before);
+        QCOMPARE(errors.count(), cycle + 1);
+        QCOMPARE(errors.last().at(0).value<QAMQP::Error>(),
+                 heartbeatFailure ? QAMQP::ConnectionForcedError : QAMQP::ResourceError);
+        QCOMPARE(discarded.count(), cycle + 1);
+        QCOMPARE(client.writeQueueDiscardCount(), quint64(cycle + 1));
+        QCOMPARE(client.discardedWriteBytes(), abandonedTotal);
+    }
+    QCOMPARE(bindingErrors.count(), 1);
+    QCOMPARE(client.writeQueueOverflowCount(), quint64(0));
+    QCOMPARE(client.reconnectAttemptCount(), quint64(cycles));
+    qInfo() << "Controlled six-stream recovery PASS: cycles" << cycles << "streams" << streams
+            << "deliveries" << (cycles + 1) * streams << "payload-bytes" << (cycles + 1) * streams * 8192
+            << "elapsed-ms" << elapsed.elapsed()
+            << "attempts" << client.reconnectAttemptCount() << "writer-discards" << discarded.count()
+            << "discarded-write-bytes" << client.discardedWriteBytes()
+            << "final-buffered-bytes" << client.bufferedWriteBytes() << "ticks" << ticks;
+    client.setAutoReconnect(false);
+    client.abort();
+    QTRY_COMPARE(disconnected.count(), cycles + 1);
 }
 
 class HeartbeatTrafficProbe : public QAmqpMethodFrameHandler
