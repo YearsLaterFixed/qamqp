@@ -62,9 +62,13 @@ jobs:
           done
           client_dir=tests/auto/qamqpclient
           (cd "$client_dir" && qmake qamqpclient.pro && make -j2)
-          for test in channelMaxNegotiation heartbeatNegotiation frameMaxNegotiation protocolMaximums clientPropertiesMerge writeQueueReservation channelAllocationLimit; do
-            (cd "$client_dir" && ./tst_qamqpclient "$test")
-          done
+          (
+            cd "$client_dir"
+            ./tst_qamqpclient channelMaxNegotiation heartbeatNegotiation frameMaxNegotiation \
+              protocolMaximums clientPropertiesMerge writeQueueReservation channelAllocationLimit \
+              autoReconnectTimeout reconnectEpisodeRequiresAmqpOpen reconnectNotificationCancellation \
+              reconnectSourcesSharePendingRetry reconnectIncreasingDelay reconnectCounterSaturation
+          )
 
   rabbitmq-integration:
     name: Full release validation (Qt ${{ matrix.qt }}, ${{ matrix.environment }})
@@ -100,6 +104,18 @@ jobs:
 
       - name: Prepare evidence directory
         run: mkdir -p "$RUNNER_TEMP/provisioning"
+
+      - name: Install legacy Qt 5 TLS test runtime
+        if: ${{ !matrix.container }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s\n' \
+            'deb [arch=amd64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://archive.ubuntu.com/ubuntu focal-updates main' \
+            > "$RUNNER_TEMP/openssl11.list"
+          apt_options=(-o "Dir::Etc::sourcelist=$RUNNER_TEMP/openssl11.list" -o Dir::Etc::sourceparts=-)
+          sudo apt-get "${apt_options[@]}" update
+          sudo apt-get "${apt_options[@]}" install -y --no-install-recommends libssl1.1=1.1.1f-1ubuntu2.24
 
       - name: Build pinned Debian 13.8 Qt SDK
         if: matrix.container
