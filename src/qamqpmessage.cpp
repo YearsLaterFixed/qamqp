@@ -1,4 +1,8 @@
 #include <QHash>
+/* Fork modifications Copyright (C) 2026 Fabian Suhr (YearsLaterFixed).
+ * Modified: 2026-12-09. Upstream: https://github.com/mbroadst/qamqp
+ * Fork/Contact: https://github.com/YearsLaterFixed/qamqp
+ * See LICENSING.md at repository root for inherited rights and notices. */
 
 #include "qamqpmessage.h"
 #include "qamqpmessage_p.h"

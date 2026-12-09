@@ -1,5 +1,5 @@
 /* Fork modifications Copyright (C) 2026 Fabian Suhr (YearsLaterFixed).
- * Modified: 2026-11-04. Upstream: https://github.com/mbroadst/qamqp
+ * Modified: 2026-12-09. Upstream: https://github.com/mbroadst/qamqp
  * Fork/Contact: https://github.com/YearsLaterFixed/qamqp
  * See LICENSING.md at repository root for inherited rights and notices. */
 
@@ -126,6 +126,8 @@ void QAmqpTable::writeFieldValue(QDataStream &stream, const QVariant &value)
     case QMetaType::QByteArray:
         type = QAmqpMetaType::Bytes;
         break;
+    case QMetaType::SChar:
+    case QMetaType::Short:
     case QMetaType::Int:
     {
         const int number = value.toInt();
@@ -140,22 +142,19 @@ void QAmqpTable::writeFieldValue(QDataStream &stream, const QVariant &value)
         }
     }
         break;
+    case QMetaType::UChar:
     case QMetaType::UShort:
-    {
-        const uint number = value.toUInt();
-        type = number <= std::numeric_limits<quint8>::max() ?
-            QAmqpMetaType::ShortShortUint : QAmqpMetaType::ShortUint;
-    }
-        break;
     case QMetaType::UInt:
     {
         const uint number = value.toUInt();
-        if (number <= std::numeric_limits<quint8>::max()) {
-            type = QAmqpMetaType::ShortShortUint;
-        } else if (number <= std::numeric_limits<quint16>::max()) {
-            type = QAmqpMetaType::ShortUint;
+        if (number <= uint(std::numeric_limits<qint8>::max())) {
+            type = QAmqpMetaType::ShortShortInt;
+        } else if (number <= uint(std::numeric_limits<qint16>::max())) {
+            type = QAmqpMetaType::ShortInt;
+        } else if (number <= uint(std::numeric_limits<qint32>::max())) {
+            type = QAmqpMetaType::LongInt;
         } else {
-            type = QAmqpMetaType::LongUint;
+            type = QAmqpMetaType::LongLongInt;
         }
     }
         break;
@@ -163,7 +162,12 @@ void QAmqpTable::writeFieldValue(QDataStream &stream, const QVariant &value)
         type = QAmqpMetaType::LongLongInt;
         break;
     case QMetaType::ULongLong:
-        type = QAmqpMetaType::LongLongUint;
+        if (value.toULongLong() > qulonglong(std::numeric_limits<qlonglong>::max())) {
+            qAmqpDebug() << Q_FUNC_INFO << "unsigned integer exceeds RabbitMQ field range";
+            stream.setStatus(QDataStream::WriteFailed);
+            return;
+        }
+        type = QAmqpMetaType::LongLongInt;
         break;
     case QMetaType::QString:
         type = QAmqpMetaType::LongString;
@@ -312,8 +316,8 @@ QVariant QAmqpTable::readFieldValue(QDataStream &stream, QAmqpMetaType::ValueTyp
 
     case QAmqpMetaType::ShortShortInt:
     {
-        char octet = 0;
-        stream.readRawData(&octet, sizeof(octet));
+        qint8 octet = 0;
+        stream >> octet;
         return QVariant::fromValue<int>(octet);
     }
     case QAmqpMetaType::ShortInt:

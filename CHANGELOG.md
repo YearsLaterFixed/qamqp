@@ -1,5 +1,10 @@
 # QAMQP 1.0.1
 
+- Corrected AMQP table numeric, floating-point and void encoding, and reject
+  unsupported values or unsigned integers above the signed 64-bit maximum.
+  Invalid publish headers report `EncodingFailed` without reserving writes.
+- Initialized default-message redelivery state and updated protocol-support
+  documentation and tutorial publish-admission handling.
 - Updated CMake, qmake and public/runtime release metadata to 1.0.1 while
   retaining SONAME `libqamqp.so.1`.
 - Added pinned Debian 13.8 Trixie amd64 / Qt 6.12.1 LTS validation alongside

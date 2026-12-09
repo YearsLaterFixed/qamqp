@@ -1,6 +1,7 @@
 #include <float.h>
+#include <limits>
 /* Fork modifications Copyright (C) 2026 Fabian Suhr (YearsLaterFixed).
- * Modified: 2026-12-08. See LICENSING.md at repository root for inherited rights.
+ * Modified: 2026-12-09. See LICENSING.md at repository root for inherited rights.
  * Fork/Contact: https://github.com/YearsLaterFixed/qamqp */
 
 #include <QScopedPointer>
@@ -1023,6 +1024,9 @@ void tst_QAMQPQueue::tableFieldDataTypes()
     headers.insert("long-uint", quint32(65536));
     headers.insert("long-long-int", qint64(-2147483648));
     headers.insert("long-long-uint", quint64(2147483648));
+    headers.insert("uint-max", std::numeric_limits<quint32>::max());
+    headers.insert("unsigned-64-max-supported", qulonglong(std::numeric_limits<qlonglong>::max()));
+    headers.insert("void", QVariant());
     headers.insert("float", 230.7);
     headers.insert("double", double(FLT_MAX));
     headers.insert("decimal-value", decimalVariant);
@@ -1050,6 +1054,11 @@ void tst_QAMQPQueue::tableFieldDataTypes()
     QCOMPARE(quint32(message.header("long-uint").toUInt()), quint32(65536));
     QCOMPARE(qint64(message.header("long-long-int").toLongLong()), qint64(-2147483648));
     QCOMPARE(quint64(message.header("long-long-uint").toLongLong()), quint64(2147483648));
+    QCOMPARE(message.header("uint-max").toULongLong(), qulonglong(std::numeric_limits<quint32>::max()));
+    QCOMPARE(message.header("unsigned-64-max-supported").toULongLong(),
+             qulonglong(std::numeric_limits<qlonglong>::max()));
+    QVERIFY(message.hasHeader("void"));
+    QVERIFY(!message.header("void").isValid());
     QCOMPARE(message.header("float").toFloat(), float(230.7));
     QCOMPARE(message.header("double").toDouble(), double(FLT_MAX));
     QCOMPARE(message.header("short-string").toString(), QLatin1String("test"));
