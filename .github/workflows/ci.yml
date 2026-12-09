@@ -16,6 +16,7 @@ permissions:
 
 env:
   QAMQP_BROKER_IMAGE: rabbitmq:3.13-management@sha256:9cfb7e92ae7d296aec4d1ae799e431209f7ed57d55f9c929d95667d0ccf1c920
+  QAMQP_EXPECT_VERSION: '1.0.0'
 
 jobs:
   broker-independent:
@@ -100,7 +101,7 @@ jobs:
           cache: true
 
       - name: Install build tools
-        run: sudo apt-get update && sudo apt-get install -y build-essential openssl cmake binutils python3
+        run: sudo apt-get update && sudo apt-get install -y build-essential openssl cmake binutils python3 abigail-tools
 
       - name: Prepare evidence directory
         run: mkdir -p "$RUNNER_TEMP/provisioning"
@@ -182,6 +183,7 @@ jobs:
             --workdir "$GITHUB_WORKSPACE" \
             --env PATH="/opt/qt/bin:$RUNNER_TEMP:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
             --env QAMQP_EXPECT_QT=6.12.1 --env QAMQP_EXPECT_DEBIAN=13.8 \
+            --env QAMQP_EXPECT_VERSION \
             --env QAMQP_RUN_SANITIZERS=1 \
             --env QAMQP_BROKER_CONTAINER --env QAMQP_BROKER_IMAGE \
             --env QAMQP_TEST_CA_CERT --env GITHUB_SHA \
@@ -207,6 +209,7 @@ jobs:
           cd "$RUNNER_TEMP"
           paths=(provisioning)
           if [ -d release-validation/evidence ]; then paths+=(release-validation/evidence); fi
+          if [ -d release-validation/packages/abi/evidence ]; then paths+=(release-validation/packages/abi/evidence); fi
           find "${paths[@]}" -type f -print0 | sort -z | xargs -0 sha256sum > validation-SHA256SUMS
 
       - uses: actions/upload-artifact@v7
@@ -216,6 +219,7 @@ jobs:
           path: |
             ${{ runner.temp }}/provisioning/
             ${{ runner.temp }}/release-validation/evidence/
+            ${{ runner.temp }}/release-validation/packages/abi/evidence/
             ${{ runner.temp }}/validation-SHA256SUMS
           if-no-files-found: error
 
@@ -245,7 +249,7 @@ jobs:
           target: desktop
           cache: true
       - name: Install package tools
-        run: sudo apt-get update && sudo apt-get install -y build-essential cmake binutils
+        run: sudo apt-get update && sudo apt-get install -y build-essential cmake binutils curl abigail-tools
       - name: Build and verify source archive
         shell: bash
         run: |
@@ -257,12 +261,14 @@ jobs:
             "$RUNNER_TEMP/package-check" 2>&1 | tee "$RUNNER_TEMP/package-validation.txt"
           cd "$RUNNER_TEMP"
           sha256sum qamqp-1.0.0.tar.gz package-validation.txt > SHA256SUMS
+          find package-check/abi/evidence -type f -print0 | sort -z | xargs -0 sha256sum >> SHA256SUMS
       - uses: actions/upload-artifact@v7
         with:
           name: source-package-qt-${{ matrix.qt }}
           path: |
             ${{ runner.temp }}/qamqp-1.0.0.tar.gz
             ${{ runner.temp }}/package-validation.txt
+            ${{ runner.temp }}/package-check/abi/evidence/
             ${{ runner.temp }}/SHA256SUMS
           if-no-files-found: error
 
