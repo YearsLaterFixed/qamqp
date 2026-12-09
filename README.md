@@ -104,7 +104,7 @@ For a vendored source checkout, use `add_subdirectory(third_party/qamqp)` and
 link `QAMQP::qamqp` instead of maintaining another source list or library version.
 Set `BUILD_SHARED_LIBS=ON` for the shared ABI-1 library or `OFF` for static linking.
 Run the Git-free install/consumer gate with
-`bash tests/files/ci/check-release.sh /tmp/qamqp-package-check`.
+`QAMQP_EXPECT_VERSION=1.0.0 bash tests/files/ci/check-release.sh /tmp/qamqp-package-check`.
 
 Incoming method validation covers connection start/secure/tune/open-ok/close,
 channel open-ok/flow/close, exchange and queue replies, basic delivery/get/return,
