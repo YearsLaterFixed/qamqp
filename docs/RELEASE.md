@@ -127,6 +127,8 @@ Qt/toolchain target, never substituted across Qt majors.
 Libabigail compares the public-header ABI, including existing virtual interfaces,
 while permitting added symbols and excluding private implementation types.
 Symbol selection covers QAMQP APIs, not incidental Qt/STL template exports.
+Compiler-emitted `QList<QAmqpExchangePrivate::PendingPublish>` methods are
+explicitly excluded; the private element name alone does not make them public API.
 Separate probes compare public object sizes/alignment. Export reports check all
 new diagnostic getters/signals, and header diffs are retained for review.
 A distinct old-API source is compiled and linked only against installed 1.0.0.
