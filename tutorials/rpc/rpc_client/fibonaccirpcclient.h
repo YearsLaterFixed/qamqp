@@ -18,7 +18,7 @@ Q_SIGNALS:
 
 public Q_SLOTS:
     bool connectToServer();
-    void call(int number);
+    bool call(int number);
 
 private Q_SLOTS:
     void clientConnected();

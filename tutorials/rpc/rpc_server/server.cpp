@@ -64,10 +64,16 @@ void Server::processRpcMessage()
     int n = rpcMessage.payload().toInt();
 
     int response = fib(n);
-    m_rpcQueue->ack(rpcMessage);
 
     QString replyTo = rpcMessage.property(QAmqpMessage::ReplyTo).toString();
     QAmqpMessage::PropertyHash properties;
     properties.insert(QAmqpMessage::CorrelationId, rpcMessage.property(QAmqpMessage::CorrelationId));
-    m_defaultExchange->publish(QByteArray::number(response), replyTo, properties);
+    const QAmqpExchange::PublishResult result =
+        m_defaultExchange->publish(QByteArray::number(response), replyTo, properties);
+    if (result == QAmqpExchange::AcceptedForWrite || result == QAmqpExchange::Queued) {
+        m_rpcQueue->ack(rpcMessage);
+    } else {
+        qWarning() << " [!] RPC response was not accepted; requeuing request";
+        m_rpcQueue->reject(rpcMessage, true);
+    }
 }

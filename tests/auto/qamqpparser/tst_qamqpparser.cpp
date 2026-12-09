@@ -2,6 +2,7 @@
 /* Fork modifications Copyright (C) 2026 Fabian Suhr (YearsLaterFixed).
  * Modified: 2026-12-08. See LICENSING.md at repository root for inherited rights.
  * Fork/Contact: https://github.com/YearsLaterFixed/qamqp */
+#include <QDate>
 #include <QRandomGenerator>
 #include <QSslSocket>
 #include <QTcpServer>
@@ -47,6 +48,10 @@ private Q_SLOTS:
     void invalidMethodValues();
     void unsignedTuneValuesRemainValid();
     void deeplyNestedArray();
+    void tableNumericValuesRoundTrip();
+    void tableVoidValueRoundTrip();
+    void unsupportedTableValuesFailSerialization();
+    void defaultMessageIsNotRedelivered();
 
     void messageBodySize_data();
     void messageBodySize();
@@ -738,6 +743,81 @@ void tst_QAMQPParser::deeplyNestedArray()
     QDataStream in(encoded);
     QAmqpTable::readFieldValue(in, QAmqpMetaType::Array); // must not crash
     QCOMPARE(in.status(), QDataStream::ReadCorruptData);
+}
+
+void tst_QAMQPParser::tableNumericValuesRoundTrip()
+{
+    QAmqpTable values;
+    values.insert("int-min", std::numeric_limits<int>::min());
+    values.insert("uint-max", std::numeric_limits<uint>::max());
+    values.insert("ushort-max", std::numeric_limits<ushort>::max());
+    values.insert("longlong-min", std::numeric_limits<qlonglong>::min());
+    values.insert("ulonglong-max", std::numeric_limits<qulonglong>::max());
+    values.insert("double-precision", 1.23456789012345);
+    values.insert("large-negative-double", -1e100);
+
+    QByteArray encoded;
+    QDataStream out(&encoded, QIODevice::WriteOnly);
+    out << values;
+    QCOMPARE(out.status(), QDataStream::Ok);
+
+    QDataStream in(encoded);
+    QAmqpTable decoded;
+    in >> decoded;
+    QCOMPARE(in.status(), QDataStream::Ok);
+    QCOMPARE(decoded.value("int-min").toInt(), std::numeric_limits<int>::min());
+    QCOMPARE(decoded.value("uint-max").toUInt(), std::numeric_limits<uint>::max());
+    QCOMPARE(decoded.value("ushort-max").toUInt(), uint(std::numeric_limits<ushort>::max()));
+    QCOMPARE(decoded.value("longlong-min").toLongLong(), std::numeric_limits<qlonglong>::min());
+    QCOMPARE(decoded.value("ulonglong-max").toULongLong(),
+             std::numeric_limits<qulonglong>::max());
+    QCOMPARE(decoded.value("double-precision").toDouble(), 1.23456789012345);
+    QCOMPARE(decoded.value("large-negative-double").toDouble(), -1e100);
+}
+
+void tst_QAMQPParser::tableVoidValueRoundTrip()
+{
+    QAmqpTable values;
+    values.insert("void", QVariant());
+
+    QByteArray encoded;
+    QDataStream out(&encoded, QIODevice::WriteOnly);
+    out << values;
+    QCOMPARE(out.status(), QDataStream::Ok);
+
+    QDataStream in(encoded);
+    QAmqpTable decoded;
+    in >> decoded;
+    QCOMPARE(in.status(), QDataStream::Ok);
+    QVERIFY(decoded.contains("void"));
+    QVERIFY(!decoded.value("void").isValid());
+}
+
+void tst_QAMQPParser::unsupportedTableValuesFailSerialization()
+{
+    const QVariant unsupported = QDate(2026, 12, 9);
+    QAmqpTable tableValue;
+    tableValue.insert("date", unsupported);
+
+    QByteArray encodedTable;
+    QDataStream tableStream(&encodedTable, QIODevice::WriteOnly);
+    tableStream << tableValue;
+    QCOMPARE(tableStream.status(), QDataStream::WriteFailed);
+    QVERIFY(encodedTable.isEmpty());
+
+    QAmqpTable arrayValue;
+    arrayValue.insert("array", QVariantList() << unsupported);
+    QByteArray encodedArray;
+    QDataStream arrayStream(&encodedArray, QIODevice::WriteOnly);
+    arrayStream << arrayValue;
+    QCOMPARE(arrayStream.status(), QDataStream::WriteFailed);
+    QVERIFY(encodedArray.isEmpty());
+}
+
+void tst_QAMQPParser::defaultMessageIsNotRedelivered()
+{
+    const QAmqpMessage message;
+    QVERIFY(!message.isRedelivered());
 }
 
 void tst_QAMQPParser::messageBodySize_data()

@@ -34,7 +34,7 @@ bool FibonacciRpcClient::connectToServer()
     return m_client->isConnected();
 }
 
-void FibonacciRpcClient::call(int number)
+bool FibonacciRpcClient::call(int number)
 {
     qDebug() << " [x] Requesting fib(" << number << ")";
     m_correlationId = QUuid::createUuid().toString();
@@ -42,7 +42,13 @@ void FibonacciRpcClient::call(int number)
     properties.insert(QAmqpMessage::ReplyTo, m_responseQueue->name());
     properties.insert(QAmqpMessage::CorrelationId, m_correlationId);
 
-    m_defaultExchange->publish(QByteArray::number(number), "rpc_queue", properties);
+    const QAmqpExchange::PublishResult result =
+        m_defaultExchange->publish(QByteArray::number(number), "rpc_queue", properties);
+    if (result != QAmqpExchange::AcceptedForWrite && result != QAmqpExchange::Queued) {
+        qWarning() << " [!] RPC request was not accepted for writing";
+        return false;
+    }
+    return true;
 }
 
 void FibonacciRpcClient::clientConnected()

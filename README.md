@@ -501,8 +501,8 @@ contracts above take precedence over historical platform/support claims.
 | ---    | ---       |
 | connection.start      | ✓ |
 | connection.start-ok   | ✓ |
-| connection.secure     | ✓ |
-| connection.secure-ok  | ✓ |
+| connection.secure     | X |
+| connection.secure-ok  | X |
 | connection.tune       | ✓ |
 | connection.tune-ok    | ✓ |
 | connection.open       | ✓ |
@@ -558,7 +558,7 @@ contracts above take precedence over historical platform/support claims.
 | basic.get-empty       | ✓ |
 | basic.ack             | ✓ |
 | basic.reject          | ✓ |
-| basic.recover         | ✓ |
+| basic.recover         | X |
 
 #### tx
 | method | supported |

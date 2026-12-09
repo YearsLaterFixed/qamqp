@@ -38,8 +38,11 @@ private Q_SLOTS:
             message = "info: Hello World!";
         else
             message = qApp->arguments().at(1);
-        exchange->publish(message, "");
-        qDebug() << " [x] Sent " << message;
+        const QAmqpExchange::PublishResult result = exchange->publish(message, "");
+        if (result == QAmqpExchange::AcceptedForWrite || result == QAmqpExchange::Queued)
+            qDebug() << " [x] Publish accepted locally: " << message;
+        else
+            qWarning() << " [!] Publish was not accepted for writing";
         m_client.disconnectFromHost();
     }
 

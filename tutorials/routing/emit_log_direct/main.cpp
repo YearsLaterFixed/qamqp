@@ -45,8 +45,12 @@ private Q_SLOTS:
             message = "Hello World!";
         }
 
-        direct_logs->publish(message, severity);
-        qDebug(" [x] Sent %s:%s", severity.toLatin1().constData(), message.toLatin1().constData());
+        const QAmqpExchange::PublishResult result = direct_logs->publish(message, severity);
+        if (result == QAmqpExchange::AcceptedForWrite || result == QAmqpExchange::Queued)
+            qDebug(" [x] Publish accepted locally: %s:%s",
+                   severity.toLatin1().constData(), message.toLatin1().constData());
+        else
+            qWarning(" [!] Publish was not accepted for writing");
         m_client.disconnectFromHost();
     }
 
