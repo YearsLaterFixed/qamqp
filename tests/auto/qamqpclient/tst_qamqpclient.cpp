@@ -80,12 +80,14 @@ public:
     QAmqpClientPrivate *state() { return d_func(); }
 };
 
-static bool runBrokerCommand(const QString &command)
+static bool runBrokerCommand(const QStringList &arguments, QByteArray *output = nullptr)
 {
     QProcess process;
-    process.start("rabbitmqctl", QStringList() << command);
-    if (!process.waitForStarted(5000))
+    process.start("rabbitmqctl", arguments);
+    if (!process.waitForStarted(5000)) {
+        qWarning() << "Could not start broker command:" << arguments << process.errorString();
         return false;
+    }
     QElapsedTimer deadline;
     deadline.start();
     while (process.state() != QProcess::NotRunning && deadline.elapsed() < 30000)
@@ -93,13 +95,47 @@ static bool runBrokerCommand(const QString &command)
     if (process.state() != QProcess::NotRunning) {
         process.kill();
         process.waitForFinished(5000);
-        qWarning() << "Broker command timed out:" << command << process.readAllStandardError();
+        qWarning() << "Broker command timed out:" << arguments << process.readAllStandardError();
         return false;
     }
     const bool succeeded = process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0;
     if (!succeeded)
-        qWarning() << "Broker command failed:" << command << process.readAllStandardError();
+        qWarning() << "Broker command failed:" << arguments << process.readAllStandardError();
+    else if (output)
+        *output = process.readAllStandardOutput();
     return succeeded;
+}
+
+static bool runBrokerCommand(const QString &command)
+{
+    return runBrokerCommand(QStringList() << command);
+}
+
+static bool hasExactlyOneConsumerPerQueue(const QList<QAmqpQueue *> &queues)
+{
+    QByteArray output;
+    if (!runBrokerCommand(QStringList() << "-q" << "list_queues" << "name" << "consumers", &output))
+        return false;
+    const QList<QByteArray> lines = output.split('\n');
+    for (QAmqpQueue *queue : queues) {
+        int matches = 0;
+        const QByteArray expected = queue->name().toUtf8();
+        for (const QByteArray &line : lines) {
+            const QList<QByteArray> fields = line.trimmed().split('\t');
+            if (fields.size() == 2 && fields.at(0) == expected) {
+                if (fields.at(1) != "1") {
+                    qWarning() << "Unexpected broker consumer count:" << line;
+                    return false;
+                }
+                ++matches;
+            }
+        }
+        if (matches != 1) {
+            qWarning() << "Missing or duplicate queue in broker consumer listing:" << queue->name();
+            return false;
+        }
+    }
+    return true;
 }
 
 class BrokerRestartGuard
@@ -189,6 +225,7 @@ void tst_QAMQPClient::multiStreamBrokerRestart()
             QTRY_COMPARE_WITH_TIMEOUT(consuming[index], cycle + 1, 15000);
             QVERIFY(queues[index]->isConsuming());
         }
+        QVERIFY2(hasExactlyOneConsumerPerQueue(queues), "Broker consumer counts are not exactly one");
         for (int index = 0; index < streams; ++index) {
             for (int message = 0; message < perStream; ++message) {
                 QCOMPARE(exchanges[index]->publish(payload(cycle, index, message), "route"),

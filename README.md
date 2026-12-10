@@ -206,6 +206,20 @@ zero-delay forced-close retries and heartbeat/writer one-second fallbacks or
 minimums. No jitter is added; use the reported effective interval rather than
 assuming every failure path uses the configured fixed delay verbatim.
 
+When enabled and allowed, socket errors, receive-heartbeat timeout, control
+writer failure, and a broker `connection.close` with `ConnectionForcedError`
+schedule a retry. Other broker connection-close errors do not themselves schedule
+one, though an independently reported socket error can do so. Observe the error
+and retry notifications and arrange application intervention if no retry is
+scheduled; do not assume every protocol error will recover automatically.
+
+For a broker connection close, `disconnected()` is emitted when the socket
+disconnects, rather than both during close handling and on socket disconnect.
+This changes the timing and count for callers that observed both notifications
+in earlier versions. Disconnect handlers should still be idempotent.
+To reconnect explicitly in response, queue the `connectToHost()` call for the
+next event-loop turn rather than invoking it directly inside `disconnected()`.
+
 Transport readiness is not application readiness. Track each stream separately
 through client `connected()` (AMQP open), exchange/queue `declared()`, queue
 `bound()` and `consuming()`, using the application's declaration/binding order.
@@ -213,6 +227,14 @@ The application remains responsible for its declaration/binding/consumption
 recovery sequence; there is no aggregate stream-ready notification. Even
 `consuming()` does not prove that stale application state has been reconciled;
 apply the loss-recovery contract below.
+
+Observe queue and exchange `error()` and `closed()` signals even if the client
+remains connected. Mark the affected stream unavailable, correct the cause,
+and rebuild its declaration, binding and consumption state. Queue consumption
+and channel-open state are cleared before `closed()` is emitted, so the queue
+can be reopened and consumed again. This changes the state visible to direct
+`closed()` callbacks compared with earlier versions. An `error()` callback
+precedes completion of the close handshake; wait for `closed()` before recovery.
 
 #### lifetime writer diagnostics
 

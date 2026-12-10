@@ -5,15 +5,27 @@ targets are listed below. Debian 11 / GCC 10.2.1 / C++11 is historical 1.0.0
 evidence; Qt 6.5.3 remains a separate CI target. RabbitMQ 3.13.7 is the pinned
 live broker baseline. Do not equate local admission with broker confirmation.
 
-The targeted exchange-compatibility CI job also exercises RabbitMQ 3.10.8 and
+The targeted broker-compatibility CI jobs also exercise RabbitMQ 3.10.8 and
 3.13.7 with Qt 5.15.2. An unknown exchange type closes the connection with
 `COMMAND_INVALID` (503) on 3.10.8, while 3.13.7 closes the channel with
 `PRECONDITION_FAILED` (406). Applications should handle the corresponding
-client or exchange error rather than assuming a single scope. On a
-connection-level close, QAMQP can emit `disconnected()` more than once; make
-disconnect handlers idempotent. This focused check, including valid fanout
-declarations, is not full certification of RabbitMQ 3.10.8 or of a particular
-Erlang or production deployment.
+client or exchange error rather than assuming a single scope. Broker connection
+close now emits `disconnected()` on socket disconnection rather than also during
+close handling. This changes notification timing and removes the duplicate
+emission seen previously; make disconnect handlers idempotent. The focused checks
+include valid fanout declarations, channel-error observability and six-stream recovery.
+They are not full certification of RabbitMQ 3.10.8 or of a particular Erlang or
+production deployment. See the README for reconnect triggers and channel-close
+recovery.
+
+Local RabbitMQ 3.10.8 testing with Qt 5.15.2 and Qt 6.12.1 covered both
+six-stream restart profiles (three broker restarts and 72 deliveries per
+profile). Broker-side counts confirmed one consumer per queue at each restart
+readiness point. Before the channel-close and disconnect changes, Qt 6.12.1
+also passed a 100-cycle graceful reconnect soak and six overflow-isolation
+cases. The stock image used Erlang/OTP 25.1.1, not the production 25.2.3;
+these results do not certify the production combination. Controlled writer and
+heartbeat failures were also tested using a synthetic peer, not the broker.
 
 ## Required Full-Validation Targets
 
@@ -169,7 +181,8 @@ of compatibility across Qt majors, compilers or unrelated platforms.
 - Separately run `multiStreamBrokerRestart`: each profile performs three actual
   disposable-broker `stop_app` / `start_app` cycles with six durable no-ack
   queues. Wait for all six bindings and consumers before publishing, and verify
-  delivery to every stream after each restart. Replace delivery observers between
+  delivery to every stream after each restart. Check the broker reports exactly
+  one consumer per queue at each readiness point. Replace delivery observers between
   failures and reject duplicate callbacks or growth in retained objects/channels.
   This is not the graceful 100-cycle soak.
 - Run `multiQueueOverflowIsolation` with independent small count, byte and body

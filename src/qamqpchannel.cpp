@@ -302,12 +302,11 @@ void QAmqpChannelPrivate::notifyClosed()
 {
     Q_Q(QAmqpChannel);
     QPointer<QAmqpChannel> guard(q);
-    Q_EMIT q->closed();
+    q->channelClosed();
     if (!guard)
         return;
-    q->channelClosed();
-    if (guard)
-        opened = false;
+    opened = false;
+    Q_EMIT q->closed();
 }
 
 void QAmqpChannelPrivate::openOk(const QAmqpMethodFrame &)

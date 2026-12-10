@@ -139,7 +139,8 @@ void tst_QAMQPExchange::invalidDeclaration()
     } else {
         QCOMPARE(clientErrors.count(), 1);
         QCOMPARE(client->error(), QAMQP::CommandInvalidError);
-        QTRY_VERIFY(!disconnected.isEmpty());
+        QTRY_COMPARE(client->socketState(), QAbstractSocket::UnconnectedState);
+        QTRY_COMPARE(disconnected.count(), 1);
         QCOMPARE(exchangeErrors.count(), 0);
         QVERIFY(!client->isConnected());
         result = "connection-503";
