@@ -461,6 +461,8 @@ void QAmqpQueue::channelOpened()
 
 void QAmqpQueue::channelClosed()
 {
+    Q_D(QAmqpQueue);
+    d->resetInternalState();
 }
 
 int QAmqpQueue::options() const

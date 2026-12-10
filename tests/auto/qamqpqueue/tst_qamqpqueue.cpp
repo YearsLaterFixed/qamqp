@@ -573,9 +573,32 @@ void tst_QAMQPQueue::invalidBind()
     QAmqpQueue *queue = client->createQueue("test-invalid-bind");
     declareQueueAndVerifyConsuming(queue);
 
+    QSignalSpy closed(queue, SIGNAL(closed()));
+    QObject observer;
+    bool closedStateUpdated = false;
+    connect(queue, &QAmqpQueue::closed, &observer, [&] {
+        closedStateUpdated = !queue->isOpen() && !queue->isConsuming();
+    });
     queue->bind("non-existant-exchange", "routingKey");
     QVERIFY(waitForSignal(queue, SIGNAL(error(QAMQP::Error))));
     QCOMPARE(queue->error(), QAMQP::NotFoundError);
+    QTRY_COMPARE(closed.count(), 1);
+    QVERIFY(client->isConnected());
+    QVERIFY(closedStateUpdated);
+    QVERIFY(!queue->isOpen());
+    QVERIFY(!queue->isConsuming());
+
+    QSignalSpy opened(queue, SIGNAL(opened()));
+    queue->reopen();
+    QTRY_COMPARE(opened.count(), 1);
+    declareQueueAndVerifyConsuming(queue);
+
+    QAmqpExchange *exchange = client->createExchange();
+    QTRY_VERIFY(exchange->isOpen());
+    QSignalSpy received(queue, SIGNAL(messageReceived()));
+    QCOMPARE(exchange->publish("recovered", queue->name()), QAmqpExchange::AcceptedForWrite);
+    QTRY_COMPARE(received.count(), 1);
+    QCOMPARE(queue->dequeue().payload(), QByteArray("recovered"));
 }
 
 void tst_QAMQPQueue::unnamed()

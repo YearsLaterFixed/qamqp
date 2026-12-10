@@ -53,6 +53,10 @@ private Q_SLOTS:
     void channelCallbackDestruction();
     void clientCallbackDestruction_data();
     void clientCallbackDestruction();
+    void brokerCloseReconnectPolicy_data();
+    void brokerCloseReconnectPolicy();
+    void reconnectFromBrokerDisconnectCallback();
+    void channelCloseClearsPendingConsume();
     void publishDeferral_data();
     void publishDeferral();
     void pendingPublishAdmission();
@@ -637,11 +641,11 @@ void tst_QAMQPFlow::clientCallbackDestruction()
         close.setArguments(arguments, out.status());
         expected << "error";
         expected << "disconnected";
-        if (code != QAMQP::ConnectionForcedError)
-            expected << "disconnected";
         state->close(close);
         if (client && action != 0)
             QTRY_COMPARE(socket->state(), QAbstractSocket::UnconnectedState);
+        else if (client && trigger == "disconnected")
+            QTRY_COMPARE(callbacks, 1);
     }
     if (action == 0)
         expected = expected.mid(0, expected.indexOf(trigger) + 1);
@@ -664,6 +668,98 @@ void tst_QAMQPFlow::clientCallbackDestruction()
         QCOMPARE(client->bufferedWriteBytes(), qlonglong(0));
     }
     delete client.data();
+}
+
+void tst_QAMQPFlow::brokerCloseReconnectPolicy_data()
+{
+    QTest::addColumn<int>("code");
+    QTest::addColumn<bool>("retry");
+    QTest::newRow("forced") << int(QAMQP::ConnectionForcedError) << true;
+    QTest::newRow("command-invalid") << int(QAMQP::CommandInvalidError) << false;
+}
+
+void tst_QAMQPFlow::brokerCloseReconnectPolicy()
+{
+    QFETCH(int, code);
+    QFETCH(bool, retry);
+    int argc = 0;
+    char *argv[] = {nullptr};
+    QCoreApplication app(argc, argv);
+    QTcpServer server;
+    ControlTestClient client;
+    QVERIFY(connectControlWriter(client, server));
+    client.setAutoReconnect(true, 60000);
+    QSignalSpy disconnected(&client, &QAmqpClient::disconnected);
+
+    QAmqpMethodFrame close(QAmqpFrame::Connection, QAmqpClientPrivate::miClose);
+    QByteArray arguments;
+    QDataStream out(&arguments, QIODevice::WriteOnly);
+    out << quint16(code);
+    QAmqpFrame::writeAmqpField(out, QAmqpMetaType::ShortString, "test close");
+    out << quint16(0) << quint16(0);
+    close.setArguments(arguments, out.status());
+    client.state()->close(close);
+    QTRY_COMPARE(client.state()->socket->state(), QAbstractSocket::UnconnectedState);
+    QCOMPARE(disconnected.count(), 1);
+    QCOMPARE(client.isReconnectScheduled(), retry);
+    client.setAutoReconnect(false);
+}
+
+void tst_QAMQPFlow::reconnectFromBrokerDisconnectCallback()
+{
+    int argc = 0;
+    char *argv[] = {nullptr};
+    QCoreApplication app(argc, argv);
+    QTcpServer server;
+    ControlTestClient client;
+    QVERIFY(connectControlWriter(client, server, true));
+    client.setHost("127.0.0.1");
+    client.setPort(server.serverPort());
+    QSignalSpy disconnected(&client, &QAmqpClient::disconnected);
+    const QMetaObject::Connection reconnect =
+        QObject::connect(&client, &QAmqpClient::disconnected, &client, [&client] {
+            QTimer::singleShot(0, &client, [&client] { client.connectToHost(); });
+        });
+
+    QAmqpMethodFrame close(QAmqpFrame::Connection, QAmqpClientPrivate::miClose);
+    QByteArray arguments;
+    QDataStream out(&arguments, QIODevice::WriteOnly);
+    out << quint16(QAMQP::CommandInvalidError);
+    QAmqpFrame::writeAmqpField(out, QAmqpMetaType::ShortString, "test close");
+    out << quint16(0) << quint16(0);
+    close.setArguments(arguments, out.status());
+    client.state()->close(close);
+    QTRY_VERIFY(server.hasPendingConnections());
+    QTRY_COMPARE(client.state()->socket->state(), QAbstractSocket::ConnectedState);
+    QCOMPARE(disconnected.count(), 1);
+    QObject::disconnect(reconnect);
+    client.abort();
+    QTRY_COMPARE(disconnected.count(), 2);
+}
+
+void tst_QAMQPFlow::channelCloseClearsPendingConsume()
+{
+    int argc = 0;
+    char *argv[] = {nullptr};
+    QCoreApplication app(argc, argv);
+    QTcpServer server;
+    ControlTestClient client;
+    QVERIFY(connectControlWriter(client, server));
+    QAmqpQueue *queue = client.createQueue("pending-consume");
+    const auto handlers = client.state()->methodHandlersByChannel.value(queue->channelNumber());
+    QCOMPARE(handlers.size(), 1);
+    QAmqpQueuePrivate *state = dynamic_cast<QAmqpQueuePrivate *>(handlers.first());
+    QVERIFY(state);
+    state->opened = true;
+    QVERIFY(queue->consume());
+    QVERIFY(!queue->consume());
+
+    QSignalSpy closed(queue, &QAmqpQueue::closed);
+    state->closeOk(QAmqpMethodFrame(QAmqpFrame::Channel, QAmqpChannelPrivate::miCloseOk));
+    QCOMPARE(closed.count(), 1);
+    QVERIFY(!queue->isOpen());
+    state->opened = true;
+    QVERIFY(queue->consume());
 }
 
 void tst_QAMQPFlow::cancellingDeferredPublishesPreservesWriterBacklog()

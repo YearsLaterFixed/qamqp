@@ -113,11 +113,42 @@ void tst_QAMQPExchange::invalidStandardDeclaration()
 void tst_QAMQPExchange::invalidDeclaration()
 {
     QAmqpExchange *exchange = client->createExchange("test-invalid-declaration");
+    QSignalSpy exchangeErrors(exchange, SIGNAL(error(QAMQP::Error)));
+    QSignalSpy clientErrors(client.data(), SIGNAL(error(QAMQP::Error)));
+    QSignalSpy channelClosed(exchange, SIGNAL(closed()));
+    QSignalSpy disconnected(client.data(), SIGNAL(disconnected()));
+    QSignalSpy declared(exchange, SIGNAL(declared()));
+    QVERIFY(exchangeErrors.isValid());
+    QVERIFY(clientErrors.isValid());
+    QVERIFY(channelClosed.isValid());
+    QVERIFY(disconnected.isValid());
+    QVERIFY(declared.isValid());
+
     exchange->declare("invalidExchangeType");
 
-    QVERIFY(waitForSignal(exchange, SIGNAL(error(QAMQP::Error))));
-    QCOMPARE(exchange->error(), QAMQP::PreconditionFailedError);
-    QVERIFY(client->isConnected());
+    QTRY_VERIFY(!exchangeErrors.isEmpty() || !clientErrors.isEmpty());
+    QByteArray result;
+    if (!exchangeErrors.isEmpty()) {
+        QCOMPARE(exchangeErrors.count(), 1);
+        QCOMPARE(exchange->error(), QAMQP::PreconditionFailedError);
+        QTRY_COMPARE(channelClosed.count(), 1);
+        QCOMPARE(clientErrors.count(), 0);
+        QCOMPARE(disconnected.count(), 0);
+        QVERIFY(client->isConnected());
+        result = "channel-406";
+    } else {
+        QCOMPARE(clientErrors.count(), 1);
+        QCOMPARE(client->error(), QAMQP::CommandInvalidError);
+        QTRY_COMPARE(client->socketState(), QAbstractSocket::UnconnectedState);
+        QTRY_COMPARE(disconnected.count(), 1);
+        QCOMPARE(exchangeErrors.count(), 0);
+        QVERIFY(!client->isConnected());
+        result = "connection-503";
+    }
+    QCOMPARE(declared.count(), 0);
+    const QByteArray expected = qgetenv("QAMQP_EXPECT_INVALID_EXCHANGE_RESULT");
+    if (!expected.isEmpty())
+        QCOMPARE(result, expected);
 }
 
 void tst_QAMQPExchange::invalidRedeclaration()

@@ -71,6 +71,72 @@ jobs:
               reconnectSourcesSharePendingRetry reconnectIncreasingDelay reconnectCounterSaturation
           )
 
+  rabbitmq-exchange-compatibility:
+    name: Broker compatibility (RabbitMQ ${{ matrix.version }})
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: '3.10.8'
+            image: rabbitmq@sha256:ee3dc3143b05f2b0e17204c9de72063724709148f5f53253ede0da651ce86a32
+            expected: connection-503
+          - version: '3.13.7'
+            image: rabbitmq@sha256:87178a0ee3e2f52980ba356d38646ed1056705ff2d5ff281f8965456eaa0c1e3
+            expected: channel-406
+    services:
+      rabbitmq:
+        image: ${{ matrix.image }}
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd "bash -c 'exec 3<>/dev/tcp/127.0.0.1/5672'"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      QAMQP_EXPECT_INVALID_EXCHANGE_RESULT: ${{ matrix.expected }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: '5.15.2'
+          host: linux
+          target: desktop
+          cache: true
+      - name: Install build tools
+        run: sudo apt-get update && sudo apt-get install -y build-essential
+      - name: Build library and compatibility tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(qmake -query QT_VERSION)" = 5.15.2
+          (cd src && qmake src.pro && make -j2)
+          (cd tests/auto/qamqpexchange && qmake qamqpexchange.pro && make -j2)
+          (cd tests/auto/qamqpqueue && qmake qamqpqueue.pro && make -j2)
+          (cd tests/auto/qamqpclient && qmake qamqpclient.pro && make -j2)
+      - name: Test invalid and valid declarations
+        working-directory: tests/auto/qamqpexchange
+        run: |
+          ./tst_qamqpexchange invalidDeclaration standardTypes:fanout \
+            standardTypes:fanout-delayed invalidRedeclaration
+      - name: Test channel failure observability
+        working-directory: tests/auto/qamqpqueue
+        run: ./tst_qamqpqueue invalidBind
+      - name: Test six-stream broker restart recovery
+        shell: bash
+        env:
+          QAMQP_BROKER_CONTAINER: ${{ job.services.rabbitmq.id }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2016
+          printf '#!/usr/bin/env bash\nexec docker exec --user rabbitmq "${QAMQP_BROKER_CONTAINER:?}" rabbitmqctl "$@"\n' \
+            > "$RUNNER_TEMP/rabbitmqctl"
+          chmod +x "$RUNNER_TEMP/rabbitmqctl"
+          export PATH="$RUNNER_TEMP:$PATH"
+          cd tests/auto/qamqpclient
+          ./tst_qamqpclient multiStreamBrokerRestart
+
   rabbitmq-integration:
     name: Full release validation (Qt ${{ matrix.qt }}, ${{ matrix.environment }})
     runs-on: ubuntu-22.04

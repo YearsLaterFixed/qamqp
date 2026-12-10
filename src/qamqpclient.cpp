@@ -1298,10 +1298,6 @@ void QAmqpClientPrivate::close(const QAmqpMethodFrame &frame)
     }
 
     connected = false;
-    Q_EMIT q->disconnected();
-    if (!guard)
-        return;
-
     // complete handshake
     QAmqpMethodFrame closeOkFrame(QAmqpFrame::Connection, QAmqpClientPrivate::miCloseOk);
     qAmqpDebug("<- connection#closeOk()");
