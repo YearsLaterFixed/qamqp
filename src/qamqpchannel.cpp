@@ -1,6 +1,6 @@
 #include <QDataStream>
 /* Fork modifications Copyright (C) 2026 Fabian Suhr (YearsLaterFixed).
- * Modified: 2026-11-04. Upstream: https://github.com/mbroadst/qamqp
+ * Modified: 2026-12-09. Upstream: https://github.com/mbroadst/qamqp
  * Fork/Contact: https://github.com/YearsLaterFixed/qamqp
  * See LICENSING.md at repository root for inherited rights and notices. */
 #include <QDebug>
@@ -14,7 +14,7 @@ QAmqpChannelPrivate::QAmqpChannelPrivate(QAmqpChannel *q)
     : channelNumber(0),
       opened(false),
       needOpen(true),
-    flowActive(true),
+      flowActive(true),
       prefetchSize(0),
       requestedPrefetchSize(0),
       prefetchCount(0),
@@ -171,6 +171,7 @@ void QAmqpChannelPrivate::flow(bool active)
 void QAmqpChannelPrivate::flow(const QAmqpMethodFrame &frame)
 {
     Q_Q(QAmqpChannel);
+    QPointer<QAmqpChannel> guard(q);
     qAmqpDebug("-> channel#flow( channel=%d, name=%s )", channelNumber, qPrintable(name));
 
     QByteArray data = frame.arguments();
@@ -183,6 +184,8 @@ void QAmqpChannelPrivate::flow(const QAmqpMethodFrame &frame)
     if (flowActive != active) {
         flowActive = active;
         Q_EMIT q->flowActiveChanged(active);
+        if (!guard)
+            return;
     }
 
     if (active)
@@ -190,8 +193,11 @@ void QAmqpChannelPrivate::flow(const QAmqpMethodFrame &frame)
     else
         Q_EMIT q->paused();
 
+    if (!guard)
+        return;
     sendFrame(flowOkFrame(channelNumber, active));
-    flowStateChanged(active);
+    if (guard)
+        flowStateChanged(active);
 }
 
 QAmqpMethodFrame QAmqpChannelPrivate::flowOkFrame(quint16 channelNumber, bool active)
@@ -253,6 +259,7 @@ void QAmqpChannelPrivate::close(int code, const QString &text, int classId, int 
 void QAmqpChannelPrivate::close(const QAmqpMethodFrame &frame)
 {
     Q_Q(QAmqpChannel);
+    QPointer<QAmqpChannel> guard(q);
     QByteArray data = frame.arguments();
     QDataStream stream(&data, QIODevice::ReadOnly);
     qint16 code = 0, classId, methodId;
@@ -268,6 +275,8 @@ void QAmqpChannelPrivate::close(const QAmqpMethodFrame &frame)
         error = checkError;
         errorString = qPrintable(text);
         Q_EMIT q->error(error);
+        if (!guard)
+            return;
     }
 
     qAmqpDebug("-> channel#close( channel=%d, name=%s, reply-code=%d, reply-text=%s, class-id=%d, method-id=%d, )",
@@ -279,7 +288,8 @@ void QAmqpChannelPrivate::close(const QAmqpMethodFrame &frame)
     sendFrame(closeOkFrame);
 
     // notify everyone that the channel was closed on us.
-    notifyClosed();
+    if (guard)
+        notifyClosed();
 }
 
 void QAmqpChannelPrivate::closeOk(const QAmqpMethodFrame &)
@@ -291,18 +301,24 @@ void QAmqpChannelPrivate::closeOk(const QAmqpMethodFrame &)
 void QAmqpChannelPrivate::notifyClosed()
 {
     Q_Q(QAmqpChannel);
+    QPointer<QAmqpChannel> guard(q);
     Q_EMIT q->closed();
+    if (!guard)
+        return;
     q->channelClosed();
-    opened = false;
+    if (guard)
+        opened = false;
 }
 
 void QAmqpChannelPrivate::openOk(const QAmqpMethodFrame &)
 {
     Q_Q(QAmqpChannel);
+    QPointer<QAmqpChannel> guard(q);
     qAmqpDebug("-> channel#openOk( channel=%d, name=%s )", channelNumber, qPrintable(name));
     opened = true;
     Q_EMIT q->opened();
-    q->channelOpened();
+    if (guard)
+        q->channelOpened();
 }
 
 void QAmqpChannelPrivate::_q_disconnected()
