@@ -1084,14 +1084,14 @@ void tst_QAMQPClient::tune()
     client.setUsername("guest");
     client.setPassword("guest");
     client.setChannelMax(15);
-    client.setFrameMax(5000);
+    client.setFrameMax(8192);
     client.setHeartbeatDelay(600);
 
     client.connectToHost();
     QVERIFY(waitForSignal(&client, SIGNAL(connected())));
     QCOMPARE((int) client.channelMax(), 15);
     QCOMPARE((int)client.heartbeatDelay(), 60);
-    QCOMPARE((int)client.frameMax(), 5000);
+    QCOMPARE((int)client.frameMax(), 8192);
 
     client.disconnectFromHost();
     QVERIFY(waitForSignal(&client, SIGNAL(disconnected())));

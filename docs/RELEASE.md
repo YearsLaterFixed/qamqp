@@ -2,15 +2,17 @@
 
 Current release: **1.0.1**, shared-library ABI **1**. The required full-validation
 targets are listed below. Debian 11 / GCC 10.2.1 / C++11 is historical 1.0.0
-evidence; Qt 6.5.3 remains a separate CI target. RabbitMQ 3.13.7 is the pinned
+evidence; Qt 6.5.3 remains a separate CI target. RabbitMQ 4.4.1 is the pinned
 live broker baseline. Do not equate local admission with broker confirmation.
 
 The targeted broker-compatibility CI jobs also exercise RabbitMQ 3.10.8 and
-3.13.7 with Qt 5.15.2. An unknown exchange type closes the connection with
-`COMMAND_INVALID` (503) on 3.10.8, while 3.13.7 closes the channel with
+4.4.1 with Qt 5.15.2. An unknown exchange type closes the connection with
+`COMMAND_INVALID` (503) on 3.10.8, while 4.4.1 closes the channel with
 `PRECONDITION_FAILED` (406). Applications should handle the corresponding
-client or exchange error rather than assuming a single scope. Broker connection
-close now emits `disconnected()` on socket disconnection rather than also during
+client or exchange error rather than assuming a single scope. RabbitMQ 4.4.1
+also rejects negotiated frame limits below 8192 bytes; applications explicitly
+setting a smaller limit must use at least 8192 bytes with this broker. Broker
+connection close now emits `disconnected()` on socket disconnection rather than also during
 close handling. This changes notification timing and removes the duplicate
 emission seen previously; make disconnect handlers idempotent. The focused checks
 include valid fanout declarations, channel-error observability and six-stream recovery.
@@ -43,7 +45,7 @@ SHA-256. It builds a release/shared, headless Qt SDK with Core, Network, Test,
 qmake and linked OpenSSL support. The build verifies `/etc/os-release`,
 `/etc/debian_version` (13.8) and the installed Qt version; a missing artifact,
 checksum mismatch or different distro is a failure, not a fallback target.
-The pinned RabbitMQ 3.13 image is also selected by its amd64 manifest digest.
+The pinned RabbitMQ 4.4.1 image is also selected by its amd64 manifest digest.
 
 The official Qt 5.15.2 binary SDK needs OpenSSL 1.1; Ubuntu 22.04's OpenSSL 3
 alone does not satisfy its TLS ABI. The legacy validation job installs only

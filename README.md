@@ -21,9 +21,12 @@ Examples are in [tutorials](tutorials).
 ## Testing
 
 GitHub Actions runs the parser and channel-flow suites without a broker on Qt
-5.15.2 and Qt 6.5.3. Both required full-validation targets start RabbitMQ 3.13.7
+5.15.2 and Qt 6.5.3. Both required full-validation targets start RabbitMQ 4.4.1
 with fresh TLS fixtures and run all six suites, including integration and
 six-stream failure/recovery tests.
+
+RabbitMQ 4.4.1 rejects negotiated frame limits below 8192 bytes. Applications
+setting `frameMax` explicitly should use at least 8192 bytes with this broker.
 
 The full release-validation matrix also configures a Linux amd64 target for
 **Debian 13.8 Trixie + Qt 6.12 LTS (exact Qt 6.12.1)**. It builds Qt Core,

@@ -1,7 +1,9 @@
 # QAMQP 1.0.1
 
-- Added focused RabbitMQ 3.10.8 and 3.13.7 exchange-declaration compatibility
+- Added focused RabbitMQ 3.10.8 and 4.4.1 exchange-declaration compatibility
   tests, covering their different unknown-type error scopes and valid fanout.
+- Updated full-validation tests for RabbitMQ 4.4.1's 8192-byte minimum
+  negotiated frame limit and asynchronous exclusive-queue cleanup.
 - Broker connection close now emits `disconnected()` on socket disconnection,
   rather than also during close handling. Applications previously observing two
   signals will receive one, later in the close sequence.

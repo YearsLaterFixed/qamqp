@@ -15,7 +15,7 @@ permissions:
   contents: read
 
 env:
-  QAMQP_BROKER_IMAGE: rabbitmq:3.13-management@sha256:9cfb7e92ae7d296aec4d1ae799e431209f7ed57d55f9c929d95667d0ccf1c920
+  QAMQP_BROKER_IMAGE: rabbitmq:4.4.1-management@sha256:85febc641981115f3fff59e2192b3a195d3b688ae227dd74dfe9ac2aa0194cfe
   QAMQP_EXPECT_VERSION: '1.0.1'
 
 jobs:
@@ -81,8 +81,8 @@ jobs:
           - version: '3.10.8'
             image: rabbitmq@sha256:ee3dc3143b05f2b0e17204c9de72063724709148f5f53253ede0da651ce86a32
             expected: connection-503
-          - version: '3.13.7'
-            image: rabbitmq@sha256:87178a0ee3e2f52980ba356d38646ed1056705ff2d5ff281f8965456eaa0c1e3
+          - version: '4.4.1'
+            image: rabbitmq@sha256:dea195907f1fe3a932dc5e9101c149657c208a6a4175d5d1615b2e7fbbf80797
             expected: channel-406
     services:
       rabbitmq:
