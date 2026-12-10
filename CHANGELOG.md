@@ -4,6 +4,8 @@
   tests, covering their different unknown-type error scopes and valid fanout.
 - Updated full-validation tests for RabbitMQ 4.4.1's 8192-byte minimum
   negotiated frame limit and asynchronous exclusive-queue cleanup.
+- Replaced separate Qt 6.5.3 CI checks with existing Qt 6.12.1 full validation,
+  removing separate Qt 6 coverage on Ubuntu and older Qt 6 coverage.
 - Broker connection close now emits `disconnected()` on socket disconnection,
   rather than also during close handling. Applications previously observing two
   signals will receive one, later in the close sequence.

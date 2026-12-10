@@ -10,7 +10,6 @@ An asynchronous Qt AMQP 0.9.1 client, maintained by
 | --- | --- |
 | 1.0.1 standalone validation: Debian 13.8 Trixie amd64, Qt 6.12.1 LTS, GCC 14.2.0 | All six suites, broker/TLS/failure recovery, sanitizers, 100-cycle soak, installed consumers and ABI compatibility |
 | 1.0.1 standalone validation: Ubuntu 22.04 amd64, Qt 5.15.2, GCC 11.4.0 | The same standalone validation gates, including the legacy TLS runtime |
-| Retained CI: Qt 6.5.3 | Parser/flow and Git-free package checks; not a new local certification |
 | Historical 1.0.0: Debian 11, Qt 5.15.2, GCC 10.2.1, C++11 | Original release baseline, preserved separately in the validation record |
 
 Qt 6 uses its own required language level. Historical upstream platform claims
@@ -20,10 +19,11 @@ Examples are in [tutorials](tutorials).
 
 ## Testing
 
-GitHub Actions runs the parser and channel-flow suites without a broker on Qt
-5.15.2 and Qt 6.5.3. Both required full-validation targets start RabbitMQ 4.4.1
-with fresh TLS fixtures and run all six suites, including integration and
-six-stream failure/recovery tests.
+GitHub Actions runs separate broker-independent parser and channel-flow checks
+on Qt 5.15.2. Both required full-validation targets start RabbitMQ 4.4.1 with
+fresh TLS fixtures and run all six suites, including integration and six-stream
+failure/recovery tests. Qt 6.12.1 parser/flow and package coverage is provided by
+its full-validation job rather than separate jobs.
 
 RabbitMQ 4.4.1 rejects negotiated frame limits below 8192 bytes. Applications
 setting `frameMax` explicitly should use at least 8192 bytes with this broker.
@@ -37,7 +37,7 @@ Git-free shared/static CMake and qmake consumers. The Trixie target additionally
 runs parser/flow with ASan/UBSan and leak detection. The separate Ubuntu
 sanitizer job uses the pinned Qt 5.15.2 SDK, checks and records
 `qmake -query QT_VERSION`, and no longer relies on the runner's distro Qt.
-Existing Qt 6.5.3 checks remain in place.
+CI no longer tests Qt 6.5.3 or Qt 6 on Ubuntu separately.
 
 Standalone 1.0.1 source-snapshot checks passed on the two required environments
 listed above; see [docs/VALIDATION.md](docs/VALIDATION.md). These results are

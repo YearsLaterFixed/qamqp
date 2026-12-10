@@ -39,10 +39,11 @@ results for the merged commit and annotated `v1.0.1` tag. Release assets record
 the corresponding commit, tag and CI run identities without self-referential
 identifiers in this document.
 
-Qt 6.5.3 checks remain configured in CI; this record does not claim a fresh local
-run on that target. The legacy Qt 5 TLS test runtime is described in
-[RELEASE.md](RELEASE.md). Other architectures, Windows/macOS, deployment images
-and additional broker versions are not certified by these amd64 checks.
+At the time of this validation, Qt 6.5.3 checks remained configured in CI; this
+record does not claim a fresh local run on that target. The legacy Qt 5 TLS test
+runtime is described in [RELEASE.md](RELEASE.md). Other architectures,
+Windows/macOS, deployment images and additional broker versions are not
+certified by these amd64 checks.
 Opt-in reconnect jitter/backoff and correlated asynchronous per-publish outcomes
 remain deferred; existing publish admission/aggregate-confirm and
 application-owned recovery policies are unchanged.
