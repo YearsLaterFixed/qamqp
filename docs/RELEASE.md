@@ -5,6 +5,16 @@ targets are listed below. Debian 11 / GCC 10.2.1 / C++11 is historical 1.0.0
 evidence; Qt 6.5.3 remains a separate CI target. RabbitMQ 3.13.7 is the pinned
 live broker baseline. Do not equate local admission with broker confirmation.
 
+The targeted exchange-compatibility CI job also exercises RabbitMQ 3.10.8 and
+3.13.7 with Qt 5.15.2. An unknown exchange type closes the connection with
+`COMMAND_INVALID` (503) on 3.10.8, while 3.13.7 closes the channel with
+`PRECONDITION_FAILED` (406). Applications should handle the corresponding
+client or exchange error rather than assuming a single scope. On a
+connection-level close, QAMQP can emit `disconnected()` more than once; make
+disconnect handlers idempotent. This focused check, including valid fanout
+declarations, is not full certification of RabbitMQ 3.10.8 or of a particular
+Erlang or production deployment.
+
 ## Required Full-Validation Targets
 
 The configured release matrix retains Qt 5.15.2 on Ubuntu 22.04 and adds

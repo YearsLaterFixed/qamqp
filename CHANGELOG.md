@@ -1,5 +1,7 @@
 # QAMQP 1.0.1
 
+- Added focused RabbitMQ 3.10.8 and 3.13.7 exchange-declaration compatibility
+  tests, covering their different unknown-type error scopes and valid fanout.
 - Made discard notification and frame dispatch safe against direct callbacks
   destroying queues, sibling handlers or the client; covered deferred deletion
   and authenticator lifetime regressions with ASan/UBSan gates.
