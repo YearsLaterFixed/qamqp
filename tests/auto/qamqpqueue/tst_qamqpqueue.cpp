@@ -631,7 +631,8 @@ void tst_QAMQPQueue::exclusiveAccess()
 
 void tst_QAMQPQueue::exclusiveRemoval()
 {
-    QAmqpQueue *queue = client->createQueue("test-exclusive-queue");
+    const QString queueName = "test-exclusive-removal-" + QUuid::createUuid().toString(QUuid::WithoutBraces);
+    QAmqpQueue *queue = client->createQueue(queueName);
     queue->declare(QAmqpQueue::Exclusive);
     QVERIFY(waitForSignal(queue, SIGNAL(declared())));
     QVERIFY(queue->options() & QAmqpQueue::Exclusive);
@@ -645,7 +646,7 @@ void tst_QAMQPQueue::exclusiveRemoval()
     secondClient.setPassword("guest");
     secondClient.connectToHost();
     QVERIFY(waitForSignal(&secondClient, SIGNAL(connected())));
-    QAmqpQueue *passiveQueue = secondClient.createQueue("test-exclusive-queue");
+    QAmqpQueue *passiveQueue = secondClient.createQueue(queueName);
     passiveQueue->declare(QAmqpQueue::Passive);
     QVERIFY(waitForSignal(passiveQueue, SIGNAL(error(QAMQP::Error))));
     QCOMPARE(passiveQueue->error(), QAMQP::NotFoundError);
