@@ -2,8 +2,8 @@
 
 Current release: **1.0.1**, shared-library ABI **1**. The required full-validation
 targets are listed below. Debian 11 / GCC 10.2.1 / C++11 is historical 1.0.0
-evidence; Qt 6.5.3 remains a separate CI target. RabbitMQ 4.4.1 is the pinned
-live broker baseline. Do not equate local admission with broker confirmation.
+evidence. RabbitMQ 4.4.1 is the pinned live broker baseline. Do not equate local
+admission with broker confirmation.
 
 The targeted broker-compatibility CI jobs also exercise RabbitMQ 3.10.8 and
 4.4.1 with Qt 5.15.2. An unknown exchange type closes the connection with
@@ -34,8 +34,10 @@ heartbeat failures were also tested using a synthetic peer, not the broker.
 The configured release matrix retains Qt 5.15.2 on Ubuntu 22.04 and adds
 **Debian 13.8 Trixie + Qt 6.12 LTS, pinned to Qt 6.12.1, Linux amd64**.
 The historical Debian 11 / GCC 10.2.1 results remain separate evidence, not a
-description of the Ubuntu runner. Qt 6.5.3 parser/flow and package checks remain.
-Release validation covers the full run on the release commit and tag. Other CPU
+description of the Ubuntu runner. The Qt 6.12.1 full-validation job covers
+parser/flow and package checks in place of separate Qt 6.5.3 jobs; CI no longer
+has separate Qt 6 coverage on Ubuntu or on older Qt 6 versions. Release
+validation covers the full run on the release commit and tag. Other CPU
 architectures, GUI stacks and deployment images are not certified by the amd64
 container.
 
