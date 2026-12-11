@@ -22,6 +22,11 @@ public:
         QAmqpTable arguments;
     };
 
+    struct PendingCancel {
+        QString tag;
+        quint64 generation;
+    };
+
     enum MethodId {
         METHOD_ID_ENUM(miDeclare, 10),
         METHOD_ID_ENUM(miBind, 20),
@@ -64,6 +69,7 @@ public:
     virtual void _q_body(const QAmqpContentBodyFrame &frame);
     void deliver(const QAmqpMethodFrame &frame);
     void getOk(const QAmqpMethodFrame &frame);
+    void cancel(const QAmqpMethodFrame &frame);
     void cancelOk(const QAmqpMethodFrame &frame);
 
     QString type;
@@ -77,6 +83,8 @@ public:
     QAmqpMessage currentMessage;
     bool consuming;
     bool consumeRequested;
+    quint64 consumerGeneration;
+    QQueue<PendingCancel> pendingCancels;
 
     qint32 messageCount;
     qint32 consumerCount;

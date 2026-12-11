@@ -118,8 +118,9 @@ The HTML entry point is `build/html/index.html`.
 
 Incoming method validation covers connection start/secure/tune/open-ok/close,
 channel open-ok/flow/close, exchange and queue replies, basic delivery/get/return,
-consumer replies, publisher acknowledgements, confirm-select-ok, and transaction
-replies. Methods are validated for complete arguments, bounded strings/tables,
+consumer replies and broker cancellation, publisher acknowledgements,
+confirm-select-ok, and transaction replies. Methods are validated for complete
+arguments, bounded strings/tables,
 defined packed bits, applicable value constraints, and no trailing arguments
 before handlers can mutate state or emit application signals. Unsupported method
 identifiers, wrong-direction methods, and malformed arguments are rejected with
@@ -238,6 +239,17 @@ and channel-open state are cleared before `closed()` is emitted, so the queue
 can be reopened and consumed again. This changes the state visible to direct
 `closed()` callbacks compared with earlier versions. An `error()` callback
 precedes completion of the close handshake; wait for `closed()` before recovery.
+
+On brokers supporting consumer-cancellation notifications, including RabbitMQ,
+QAMQP also emits `cancelled(tag)` when the broker cancels a consumer, for example
+after queue deletion. `isConsuming()` is false
+and the consumer tag is cleared before the signal; the connection and channel
+may remain open. The signal does not identify the cause or establish whether
+the queue still exists: `isDeclared()` is not a broker existence check.
+Applications should mark the stream unavailable and decide when to redeclare,
+rebind and consume again. No automatic recovery is performed. The AMQP
+client-properties `capabilities` key is reserved for protocol negotiation; a
+custom property with that name is ignored on the wire and produces a warning.
 
 #### lifetime writer diagnostics
 

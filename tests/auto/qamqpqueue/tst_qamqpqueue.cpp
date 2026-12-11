@@ -41,6 +41,7 @@ private Q_SLOTS:
     void canOnlyStartConsumingOnce();
     void ensureConsumeOnlySentOnce();
     void cancel();
+    void brokerCancellation();
     void invalidCancelBecauseNotConsuming();
     void invalidCancelBecauseInvalidConsumerTag();
     void getEmpty();
@@ -835,6 +836,59 @@ void tst_QAMQPQueue::cancel()
     QVERIFY(!cancelSpy.isEmpty());
     QList<QVariant> arguments = cancelSpy.takeFirst();
     QCOMPARE(arguments.at(0).toString(), consumerTag);
+}
+
+void tst_QAMQPQueue::brokerCancellation()
+{
+    const QString name = "broker-cancel-" + QUuid::createUuid().toString(QUuid::WithoutBraces);
+    QAmqpQueue *queue = client->createQueue(name);
+    QSignalSpy declared(queue, &QAmqpQueue::declared);
+    QSignalSpy consuming(queue, &QAmqpQueue::consuming);
+    QSignalSpy cancelled(queue, &QAmqpQueue::cancelled);
+    QSignalSpy received(queue, &QAmqpQueue::messageReceived);
+    QSignalSpy closed(queue, &QAmqpQueue::closed);
+    QSignalSpy errors(client.data(), SIGNAL(error(QAMQP::Error)));
+    queue->declare(QAmqpQueue::Durable);
+    QTRY_COMPARE(declared.count(), 1);
+    QVERIFY(queue->consume(QAmqpQueue::coNoAck));
+    QTRY_COMPARE(consuming.count(), 1);
+    const QString tag = queue->consumerTag();
+
+    QAmqpClient remover;
+    remover.setUsername("guest");
+    remover.setPassword("guest");
+    QSignalSpy removerConnected(&remover, &QAmqpClient::connected);
+    remover.connectToHost();
+    QTRY_COMPARE(removerConnected.count(), 1);
+    QAmqpQueue *remoteQueue = remover.createQueue(name);
+    QSignalSpy remoteDeclared(remoteQueue, &QAmqpQueue::declared);
+    QSignalSpy removed(remoteQueue, &QAmqpQueue::removed);
+    remoteQueue->declare(QAmqpQueue::Durable);
+    QTRY_COMPARE(remoteDeclared.count(), 1);
+    remoteQueue->remove(QAmqpQueue::roForce);
+    QTRY_COMPARE(removed.count(), 1);
+    QTRY_COMPARE(cancelled.count(), 1);
+    QCOMPARE(cancelled.first().first().toString(), tag);
+    QVERIFY(!queue->isConsuming());
+    QVERIFY(queue->consumerTag().isEmpty());
+    QVERIFY(client->isConnected());
+    QVERIFY(queue->isOpen());
+    QCOMPARE(closed.count(), 0);
+    QCOMPARE(errors.count(), 0);
+
+    queue->declare(QAmqpQueue::Durable);
+    QTRY_COMPARE(declared.count(), 2);
+    QVERIFY(queue->consume(QAmqpQueue::coNoAck));
+    QTRY_COMPARE(consuming.count(), 2);
+    QAmqpExchange *exchange = client->createExchange();
+    const QAmqpExchange::PublishResult result = exchange->publish("after-cancellation", name);
+    QVERIFY(result == QAmqpExchange::AcceptedForWrite || result == QAmqpExchange::Queued);
+    QTRY_COMPARE(received.count(), 1);
+    QCOMPARE(queue->dequeue().payload(), QByteArray("after-cancellation"));
+    QSignalSpy localRemoved(queue, &QAmqpQueue::removed);
+    queue->remove(QAmqpQueue::roForce);
+    QTRY_COMPARE(localRemoved.count(), 1);
+    remover.disconnectFromHost();
 }
 
 void tst_QAMQPQueue::invalidCancelBecauseNotConsuming()

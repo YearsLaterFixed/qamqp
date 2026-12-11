@@ -123,6 +123,7 @@ Q_SIGNALS:
     void messageDiscarded(qlonglong deliveryTag, QAmqpQueue::OverflowReason reason);
     void empty();
     void consuming(const QString &consumerTag);
+    // Also emitted for broker-initiated cancellation, after clearing consumer state.
     void cancelled(const QString &consumerTag);
 
 public Q_SLOTS:
