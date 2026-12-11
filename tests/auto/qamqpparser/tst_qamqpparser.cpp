@@ -71,6 +71,12 @@ private Q_SLOTS:
     void queueDiscardCounterSaturation();
     void queueCallbackDestruction_data();
     void queueCallbackDestruction();
+    void brokerCancellation_data();
+    void brokerCancellation();
+    void brokerCancellationCallbackDestruction_data();
+    void brokerCancellationCallbackDestruction();
+    void cancellationCapability_data();
+    void cancellationCapability();
     void partialBodyDisconnectResetsDelivery_data();
     void partialBodyDisconnectResetsDelivery();
 
@@ -555,6 +561,8 @@ void tst_QAMQPParser::incomingMethodSchemas_data()
     add("queue-unbind-ok", QAmqpFrame::Queue, 51, QByteArray());
     add("basic-qos-ok", QAmqpFrame::Basic, 11, QByteArray());
     add("basic-consume-ok", QAmqpFrame::Basic, 21, consumer);
+    add("basic-cancel-wait", QAmqpFrame::Basic, 30, consumer + QByteArray(1, char(0)));
+    add("basic-cancel-no-wait", QAmqpFrame::Basic, 30, consumer + QByteArray(1, char(1)));
     add("basic-cancel-ok", QAmqpFrame::Basic, 31, consumer);
     add("basic-return", QAmqpFrame::Basic, 50, returned);
     add("basic-deliver", QAmqpFrame::Basic, 60, consumer + delivery);
@@ -645,6 +653,9 @@ void tst_QAMQPParser::invalidMethodValues_data()
     add("flow-ok-invalid-bits", QAmqpFrame::Channel, 21, QByteArray(1, char(0x80)));
     add("empty-consumer", QAmqpFrame::Basic, 21, QByteArray(1, char(0)));
     add("empty-cancel-tag", QAmqpFrame::Basic, 31, QByteArray(1, char(0)));
+    add("empty-broker-cancel-tag", QAmqpFrame::Basic, 30, QByteArray(2, char(0)));
+    add("broker-cancel-invalid-bits", QAmqpFrame::Basic, 30,
+        encodedString("consumer", QAmqpMetaType::ShortString) + QByteArray(1, char(2)));
     add("short-string-overrun", QAmqpFrame::Basic, 21, QByteArray::fromHex("0561"));
     add("long-string-overrun", QAmqpFrame::Connection, 20, QByteArray::fromHex("0000000561"));
     add("ack-zero-single-tag", QAmqpFrame::Basic, 80, QByteArray(9, char(0)));
@@ -1245,6 +1256,234 @@ static QByteArray serializeTestFrame(const QAmqpFrame &frame)
     QDataStream stream(&bytes, QIODevice::WriteOnly);
     stream << frame;
     return bytes;
+}
+
+void tst_QAMQPParser::cancellationCapability_data()
+{
+    QTest::addColumn<bool>("reservedProperty");
+    QTest::newRow("default") << false;
+    QTest::newRow("reserved-custom-property") << true;
+}
+
+void tst_QAMQPParser::cancellationCapability()
+{
+    QFETCH(bool, reservedProperty);
+    int argc = 0;
+    char *argv[] = {nullptr};
+    QCoreApplication app(argc, argv);
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+    PartialDeliveryClient client;
+    client.addCustomProperty("operator", "test");
+    if (reservedProperty)
+        client.addCustomProperty("capabilities", "invalid-override");
+    QSslSocket *socket = client.state()->socket;
+    QObject::disconnect(socket, SIGNAL(connected()), &client, SLOT(_q_socketConnected()));
+    socket->connectToHost(QHostAddress::LocalHost, server.serverPort());
+    QVERIFY(socket->waitForConnected(1000));
+    QVERIFY(server.hasPendingConnections() || server.waitForNewConnection(1000));
+    QTcpSocket *peer = server.nextPendingConnection();
+    if (reservedProperty)
+        QTest::ignoreMessage(QtWarningMsg, "QAmqpClient: custom capabilities property is reserved");
+    client.state()->startOk();
+    QTRY_VERIFY(peer->bytesAvailable() >= QAmqpFrame::HEADER_SIZE);
+    QDataStream header(peer->peek(QAmqpFrame::HEADER_SIZE));
+    quint8 type = 0;
+    quint16 channel = 0;
+    quint32 payloadSize = 0;
+    header >> type >> channel >> payloadSize;
+    QCOMPARE(header.status(), QDataStream::Ok);
+    QTRY_VERIFY(peer->bytesAvailable() >= QAmqpFrame::HEADER_SIZE + payloadSize + QAmqpFrame::FRAME_END_SIZE);
+    QDataStream input(peer->readAll());
+    QAmqpMethodFrame startOk;
+    input >> startOk;
+    QCOMPARE(input.status(), QDataStream::Ok);
+    QCOMPARE(startOk.methodClass(), QAmqpFrame::Connection);
+    QCOMPARE(startOk.id(), qint16(QAmqpClientPrivate::miStartOk));
+    QDataStream arguments(startOk.arguments());
+    QAmqpTable properties;
+    arguments >> properties;
+    QCOMPARE(arguments.status(), QDataStream::Ok);
+    QCOMPARE(properties.value("operator").toString(), QString("test"));
+    const QVariant capability = properties.value("capabilities").toHash().value("consumer_cancel_notify");
+    QCOMPARE(capability.userType(), int(QMetaType::Bool));
+    QVERIFY(capability.toBool());
+}
+
+void tst_QAMQPParser::brokerCancellation_data()
+{
+    QTest::addColumn<bool>("noWait");
+    QTest::newRow("reply-required") << false;
+    QTest::newRow("no-reply") << true;
+}
+
+void tst_QAMQPParser::brokerCancellation()
+{
+    QFETCH(bool, noWait);
+    int argc = 0;
+    char *argv[] = {nullptr};
+    QCoreApplication app(argc, argv);
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+    PartialDeliveryClient client;
+    QAmqpQueue *queue = client.createQueue("cancelled");
+    QAmqpQueue *sibling = client.createQueue("other", queue->channelNumber());
+    QAmqpQueuePrivate *state = client.queueState(queue);
+    QAmqpQueuePrivate *other = client.queueState(sibling);
+    QVERIFY(state);
+    QVERIFY(other);
+    state->opened = true;
+    state->consuming = true;
+    state->consumerTag = "consumer";
+    other->opened = true;
+    other->consuming = true;
+    other->consumerTag = "other-consumer";
+    QSignalSpy cancelled(queue, &QAmqpQueue::cancelled);
+    QSignalSpy siblingCancelled(sibling, &QAmqpQueue::cancelled);
+    bool stateClearedInCallback = false;
+    QObject::connect(queue, &QAmqpQueue::cancelled, &client, [&] {
+        stateClearedInCallback = !queue->isConsuming() && queue->consumerTag().isEmpty();
+    });
+    QSslSocket *socket = client.state()->socket;
+    QObject::disconnect(socket, SIGNAL(readyRead()), &client, SLOT(_q_readyRead()));
+    socket->connectToHost(QHostAddress::LocalHost, server.serverPort());
+    QVERIFY(socket->waitForConnected(1000));
+    QVERIFY(server.hasPendingConnections() || server.waitForNewConnection(1000));
+    QTcpSocket *peer = server.nextPendingConnection();
+    QVERIFY(peer);
+
+    QVERIFY(queue->cancel());
+    QTRY_VERIFY(peer->bytesAvailable() > 0);
+    peer->readAll();
+    QAmqpMethodFrame cancel(QAmqpFrame::Basic, QAmqpChannelPrivate::bmCancel);
+    cancel.setChannel(queue->channelNumber());
+    cancel.setArguments(encodedString("unknown", QAmqpMetaType::ShortString) + QByteArray(1, char(1)));
+    peer->write(serializeTestFrame(cancel));
+    peer->flush();
+    QVERIFY(socket->waitForReadyRead(1000));
+    client.state()->_q_readyRead();
+    QVERIFY(queue->isConsuming());
+    QVERIFY(sibling->isConsuming());
+    QCOMPARE(cancelled.count(), 0);
+    QCOMPARE(siblingCancelled.count(), 0);
+
+    cancel.setArguments(encodedString("consumer", QAmqpMetaType::ShortString) +
+                        QByteArray(1, char(noWait)));
+    peer->write(serializeTestFrame(cancel));
+    peer->flush();
+    QVERIFY(socket->waitForReadyRead(1000));
+    client.state()->_q_readyRead();
+    QCOMPARE(cancelled.count(), 1);
+    QVERIFY(stateClearedInCallback);
+    QCOMPARE(cancelled.first().first().toString(), QString("consumer"));
+    QVERIFY(!queue->isConsuming());
+    QVERIFY(queue->consumerTag().isEmpty());
+    QVERIFY(sibling->isConsuming());
+    QCOMPARE(siblingCancelled.count(), 0);
+    if (!noWait) {
+        QTRY_VERIFY(peer->bytesAvailable() > 0);
+        QDataStream input(peer->readAll());
+        QAmqpMethodFrame reply;
+        input >> reply;
+        QCOMPARE(input.status(), QDataStream::Ok);
+        QCOMPARE(reply.methodClass(), QAmqpFrame::Basic);
+        QCOMPARE(reply.id(), qint16(QAmqpChannelPrivate::bmCancelOk));
+        QCOMPARE(reply.channel(), quint16(queue->channelNumber()));
+        QCOMPARE(reply.arguments(), encodedString("consumer", QAmqpMetaType::ShortString));
+        quint8 frameEnd = 0;
+        input >> frameEnd;
+        QCOMPARE(frameEnd, quint8(QAmqpFrame::FRAME_END));
+        QVERIFY(input.atEnd());
+    } else {
+        QTest::qWait(50);
+        QCOMPARE(peer->bytesAvailable(), qint64(0));
+    }
+
+    cancel.setArguments(encodedString("consumer", QAmqpMetaType::ShortString) + QByteArray(1, char(1)));
+    peer->write(serializeTestFrame(cancel));
+    peer->flush();
+    QVERIFY(socket->waitForReadyRead(1000));
+    client.state()->_q_readyRead();
+    QCOMPARE(cancelled.count(), 1);
+
+    QAmqpMethodFrame consumed(QAmqpFrame::Basic, QAmqpChannelPrivate::bmConsumeOk);
+    consumed.setChannel(queue->channelNumber());
+    consumed.setArguments(encodedString("consumer", QAmqpMetaType::ShortString));
+    state->consumeOk(consumed);
+    QVERIFY(queue->isConsuming());
+    QAmqpMethodFrame cancelOk(QAmqpFrame::Basic, QAmqpChannelPrivate::bmCancelOk);
+    cancelOk.setChannel(queue->channelNumber());
+    cancelOk.setArguments(encodedString("consumer", QAmqpMetaType::ShortString));
+    peer->write(serializeTestFrame(cancelOk));
+    peer->flush();
+    QVERIFY(socket->waitForReadyRead(1000));
+    client.state()->_q_readyRead();
+    QVERIFY(queue->isConsuming());
+    QCOMPARE(cancelled.count(), 1);
+    QVERIFY(sibling->isConsuming());
+
+    state->consuming = false;
+    state->consumeRequested = true;
+    state->consumerTag = "pending";
+    cancel.setArguments(encodedString("pending", QAmqpMetaType::ShortString) + QByteArray(1, char(1)));
+    peer->write(serializeTestFrame(cancel));
+    peer->flush();
+    QVERIFY(socket->waitForReadyRead(1000));
+    client.state()->_q_readyRead();
+    QCOMPARE(cancelled.count(), 2);
+    QCOMPARE(cancelled.last().first().toString(), QString("pending"));
+    QVERIFY(!state->consumeRequested);
+    QVERIFY(sibling->isConsuming());
+}
+
+void tst_QAMQPParser::brokerCancellationCallbackDestruction_data()
+{
+    QTest::addColumn<int>("target");
+    QTest::newRow("queue") << 0;
+    QTest::newRow("client") << 1;
+    QTest::newRow("sibling") << 2;
+}
+
+void tst_QAMQPParser::brokerCancellationCallbackDestruction()
+{
+    QFETCH(int, target);
+    int argc = 0;
+    char *argv[] = {nullptr};
+    QCoreApplication app(argc, argv);
+    QObject owner;
+    QPointer<PartialDeliveryClient> client = new PartialDeliveryClient;
+    client->setParent(&owner);
+    QPointer<QAmqpQueue> queue = client->createQueue("cancelled");
+    QPointer<QAmqpQueue> sibling = client->createQueue("sibling", queue->channelNumber());
+    QAmqpQueuePrivate *state = client->queueState(queue);
+    state->consuming = true;
+    state->consumerTag = "consumer";
+    int callbacks = 0;
+    QObject::connect(queue, &QAmqpQueue::cancelled, &owner, [&] {
+        ++callbacks;
+        QObject *object = target == 1 ? static_cast<QObject *>(client.data())
+            : target == 2 ? static_cast<QObject *>(sibling.data()) : queue.data();
+        delete object;
+    });
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+    QSslSocket *socket = client->state()->socket;
+    QObject::disconnect(socket, SIGNAL(readyRead()), client.data(), SLOT(_q_readyRead()));
+    socket->connectToHost(QHostAddress::LocalHost, server.serverPort());
+    QVERIFY(socket->waitForConnected(1000));
+    QVERIFY(server.hasPendingConnections() || server.waitForNewConnection(1000));
+    QTcpSocket *peer = server.nextPendingConnection();
+    QAmqpMethodFrame cancel(QAmqpFrame::Basic, QAmqpChannelPrivate::bmCancel);
+    cancel.setChannel(queue->channelNumber());
+    cancel.setArguments(encodedString("consumer", QAmqpMetaType::ShortString) + QByteArray(1, char(0)));
+    peer->write(serializeTestFrame(cancel));
+    peer->flush();
+    QVERIFY(socket->waitForReadyRead(1000));
+    client->state()->_q_readyRead();
+    QCOMPARE(callbacks, 1);
+    QCOMPARE(client.isNull(), target == 1);
+    QCOMPARE(queue.isNull(), target == 0 || target == 1);
+    QCOMPARE(sibling.isNull(), target == 1 || target == 2);
 }
 
 void tst_QAMQPParser::queueCallbackDestruction_data()

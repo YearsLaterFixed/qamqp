@@ -374,6 +374,9 @@ bool QAmqpClientPrivate::validateMethodArguments(const QAmqpMethodFrame &frame)
         case QAmqpChannelPrivate::bmCancelOk:
             valid = readString(QAmqpMetaType::ShortString, true);
             break;
+        case QAmqpChannelPrivate::bmCancel:
+            valid = readString(QAmqpMetaType::ShortString, true) && readBits(0x01);
+            break;
         case QAmqpChannelPrivate::bmReturn: {
             quint16 code = 0;
             stream >> code;
@@ -774,6 +777,17 @@ void QAmqpClientPrivate::_q_readyRead()
                         break;
                     close(QAMQP::ChannelError, "method frame references unknown channel");
                     return;
+                }
+                if (frame.methodClass() == QAmqpFrame::Basic &&
+                    frame.id() == QAmqpChannelPrivate::bmCancel) {
+                    const QByteArray arguments = frame.arguments();
+                    if (arguments.at(arguments.size() - 1) == 0) {
+                        QAmqpMethodFrame reply(QAmqpFrame::Basic, QAmqpChannelPrivate::bmCancelOk);
+                        reply.setChannel(frame.channel());
+                        reply.setArguments(arguments.left(arguments.size() - 1));
+                        if (!sendFrame(reply) || !guard)
+                            return;
+                    }
                 }
                 for (const auto &handler : handlers) {
                     if (!guard)
@@ -1325,6 +1339,11 @@ void QAmqpClientPrivate::startOk()
     defaultProperties["platform"] = QString("Qt %1").arg(qVersion());
     defaultProperties["product"] = QString("QAMQP");
     QAmqpTable clientProperties = mergeClientProperties(defaultProperties, customProperties);
+    if (clientProperties.contains("capabilities"))
+        qWarning("QAmqpClient: custom capabilities property is reserved");
+    QVariantHash capabilities;
+    capabilities.insert("consumer_cancel_notify", true);
+    clientProperties.insert("capabilities", capabilities);
     stream << clientProperties;
 
     auth->write(stream);

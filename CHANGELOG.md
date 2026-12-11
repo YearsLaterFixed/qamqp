@@ -1,5 +1,9 @@
 # QAMQP 1.0.1
 
+- Advertise RabbitMQ consumer-cancellation notifications and handle broker
+  `basic.cancel` without closing the channel. The existing `cancelled()` signal
+  now also reports broker-initiated cancellation, after clearing consumption
+  state. Applications remain responsible for recovery.
 - Added focused RabbitMQ 3.10.8 and 4.4.1 exchange-declaration compatibility
   tests, covering their different unknown-type error scopes and valid fanout.
 - Updated full-validation tests for RabbitMQ 4.4.1's 8192-byte minimum

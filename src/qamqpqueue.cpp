@@ -24,6 +24,7 @@ QAmqpQueuePrivate::QAmqpQueuePrivate(QAmqpQueue *q)
       recievingMessage(false),
       consuming(false),
       consumeRequested(false),
+      consumerGeneration(0),
       messageCount(0),
     consumerCount(0),
     bufferedBytes(0),
@@ -59,6 +60,7 @@ void QAmqpQueuePrivate::resetInternalState()
     discardedDeliveryTag = 0;
     consuming = false;
     consumeRequested = false;
+    pendingCancels.clear();
 }
 
 bool QAmqpQueuePrivate::isAcceptableBodySize(qlonglong declaredBodySize)
@@ -160,6 +162,9 @@ bool QAmqpQueuePrivate::_q_method(const QAmqpMethodFrame &frame)
             break;
         case bmGetEmpty:
             Q_EMIT q->empty();
+            break;
+        case bmCancel:
+            cancel(frame);
             break;
         case bmCancelOk:
             cancelOk(frame);
@@ -361,6 +366,7 @@ void QAmqpQueuePrivate::consumeOk(const QAmqpMethodFrame &frame)
     QByteArray data = frame.arguments();
     QDataStream stream(&data, QIODevice::ReadOnly);
     consumerTag = QAmqpFrame::readAmqpField(stream, QAmqpMetaType::ShortString).toString();
+    ++consumerGeneration;
     consuming = true;
     consumeRequested = false;
 
@@ -413,24 +419,39 @@ void QAmqpQueuePrivate::declare()
         delayedDeclare = false;
 }
 
-void QAmqpQueuePrivate::cancelOk(const QAmqpMethodFrame &frame)
+void QAmqpQueuePrivate::cancel(const QAmqpMethodFrame &frame)
 {
     Q_Q(QAmqpQueue);
-    qAmqpDebug() << Q_FUNC_INFO;
     QByteArray data = frame.arguments();
     QDataStream in(&data, QIODevice::ReadOnly);
-    QString consumer = QAmqpFrame::readAmqpField(in, QAmqpMetaType::ShortString).toString();
-    if (consumerTag != consumer) {
-        qAmqpDebug() << Q_FUNC_INFO << "invalid consumer tag: " << consumer;
+    const QString consumer = QAmqpFrame::readAmqpField(in, QAmqpMetaType::ShortString).toString();
+    if ((!consuming && !consumeRequested) || consumerTag != consumer)
         return;
-    }
-
-    qAmqpDebug("-> queue[ %s ]#cancelOk( consumer-tag=%s )", qPrintable(name), qPrintable(consumerTag));
 
     consumerTag.clear();
     consuming = false;
     consumeRequested = false;
     Q_EMIT q->cancelled(consumer);
+}
+
+void QAmqpQueuePrivate::cancelOk(const QAmqpMethodFrame &frame)
+{
+    Q_Q(QAmqpQueue);
+    QByteArray data = frame.arguments();
+    QDataStream in(&data, QIODevice::ReadOnly);
+    const QString consumer = QAmqpFrame::readAmqpField(in, QAmqpMetaType::ShortString).toString();
+    for (int i = 0; i < pendingCancels.size(); ++i) {
+        if (pendingCancels.at(i).tag != consumer)
+            continue;
+        const quint64 generation = pendingCancels.takeAt(i).generation;
+        if (!consuming || consumerTag != consumer || generation != consumerGeneration)
+            return;
+        consumerTag.clear();
+        consuming = false;
+        consumeRequested = false;
+        Q_EMIT q->cancelled(consumer);
+        return;
+    }
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -904,6 +925,10 @@ bool QAmqpQueue::cancel(bool noWait)
     qAmqpDebug("<- basic#cancel( consumer-tag=%s, no-wait=%d )", qPrintable(d->consumerTag), noWait);
 
     frame.setArguments(arguments, out.status());
+    if (!noWait) {
+        QAmqpQueuePrivate::PendingCancel pending = {d->consumerTag, d->consumerGeneration};
+        d->pendingCancels.enqueue(pending);
+    }
     d->sendFrame(frame);
     return true;
 }
